@@ -2051,7 +2051,7 @@ struct SpectralPhysics {
     /// Unlike the LUT path, source RGB may legitimately exceed one after
     /// auto exposure. No implicit clipping or mobile colour fallback.
     func sourceCameraRaw(
-        encodedRGB:[Double],cameraEV:Double
+        encodedRGB:[Double],cameraEV:Double,preparedCameraScale:Double?=nil
     ) throws -> [Double] {
         guard encodedRGB.count==3,
               encodedRGB.allSatisfy({ $0.isFinite }),
@@ -2070,9 +2070,15 @@ struct SpectralPhysics {
         case .mallett2019:
             raw = sourceMallettRaw(linearRGB:linear)
         }
-        let irradiance=try Build83OriginalCameraPhoton.exposureCompensated(
-            raw,ev:cameraEV
-        )
+        let irradiance:[Double]
+        if let scale=preparedCameraScale {
+            guard scale.isFinite,scale>0,raw.allSatisfy({$0.isFinite}) else {
+                throw PhysicsError.invalid("原版预计算相机倍率无效")
+            }
+            irradiance=raw.map {$0*scale}
+        } else {
+            irradiance=try Build83OriginalCameraPhoton.exposureCompensated(raw,ev:cameraEV)
+        }
         guard irradiance.count==3,
               irradiance.allSatisfy({ $0.isFinite }) else {
             throw PhysicsError.invalid("原版相机 Hanatos 光子输出非有限")
@@ -2194,8 +2200,20 @@ struct SpectralPhysics {
     /// 10**log exposure BEFORE the full-image enlarger diffusion PSF.
     /// The per-pixel printing path still uses this same printRaw,
     /// reference, exposure and preflash formula.
+    struct PreparedPrintPhotonConstants {
+        let divisor:Double
+        let preflash:SIMD3<Double>
+        let exposure:Double
+    }
+
+    func prepareSourcePrintPhotonConstants(paperEV:Double)->PreparedPrintPhotonConstants {
+        .init(divisor:max(printReference,1e-10),
+              preflash:SIMD3<Double>(opticalPreflashRaw[0],opticalPreflashRaw[1],opticalPreflashRaw[2]),
+              exposure:pow(2.0,paperEV+correctedPrintExposureEV))
+    }
+
     func sourceSpatialPrintPhoton(
-        filmDensity:[Double],paperEV:Double
+        filmDensity:[Double],paperEV:Double,prepared:PreparedPrintPhotonConstants?=nil
     ) throws -> [Double] {
         guard !isPositive,useOriginalPrintOptics,
               filmDensity.count==3,filmDensity.allSatisfy({ $0.isFinite }),
@@ -2209,9 +2227,9 @@ struct SpectralPhysics {
         let raw=preparedPrintSum.evaluateLanes(
             SIMD3<Double>(filmDensity[0],filmDensity[1],filmDensity[2]),
             clampDensity:false,scan:false)
-        let sourceLog=OPTSourceOpticalTriplets.paperLog(raw,reference:printReference,
-            preflash:SIMD3<Double>(opticalPreflashRaw[0],opticalPreflashRaw[1],opticalPreflashRaw[2]),
-            printEV:paperEV+correctedPrintExposureEV)
+        let constants=prepared ?? prepareSourcePrintPhotonConstants(paperEV:paperEV)
+        let sourceLog=OPTSourceOpticalTriplets.paperLogPrepared(raw,divisor:constants.divisor,
+            preflash:constants.preflash,exposure:constants.exposure)
         let irradiance=[pow(10.0,sourceLog[0]),pow(10.0,sourceLog[1]),pow(10.0,sourceLog[2])]
         guard irradiance.allSatisfy({ $0.isFinite && $0>=0 }) else {
             throw PhysicsError.invalid("原版相纸曝光之前光谱 RAW 非有限")

@@ -1227,13 +1227,16 @@ enum OriginalSourcePhysicalImage {
                 }
             }
         }
+        // Immutable per-frame exposure constants; exact libm and division.
+        let printPhotonConstants=activePrintDiffusion
+            ? engine.prepareSourcePrintPhotonConstants(paperEV:parameters.paperEV) : nil
         // Same original PrintingStage / scanner math for either film-density
         // path; only independent pixels can execute in different workers.
         func printPixel(_ density:[Double],paperObserver:(([Double],[Double])->Void)?) throws -> [Double] {
             let rgb:[Double]
             if activePrintDiffusion {
                 rgb=try engine.sourceSpatialPrintPhoton(
-                    filmDensity:density,paperEV:parameters.paperEV
+                    filmDensity:density,paperEV:parameters.paperEV,prepared:printPhotonConstants
                 )
             } else if let preparedPaper {
                 rgb=try engine.scanSourcePaperDensity(
@@ -1311,7 +1314,8 @@ enum OriginalSourcePhysicalImage {
             )
             stageDoubleObserver?("cameraAutoExposureEV",[autoEV])
             let autoScale=pow(2.0,autoEV)
-            guard autoScale.isFinite && autoScale>0 else {
+            let cameraEVScale=pow(2.0,parameters.cameraEV)
+            guard autoScale.isFinite && autoScale>0 && cameraEVScale.isFinite && cameraEVScale>0 else {
                 throw Failure.invalid("原版源测光 RGB 倍率溢出")
             }
             for p in 0..<(w*h) {
@@ -1326,7 +1330,7 @@ enum OriginalSourcePhysicalImage {
                 // photon conversion consumes, without recalculating it.
                 for c in 0..<3 { rgbPreObserved?[k+c]=rgb[c] }
                 let photons=try engine.sourceCameraRaw(
-                    encodedRGB:rgb,cameraEV:parameters.cameraEV
+                    encodedRGB:rgb,cameraEV:parameters.cameraEV,preparedCameraScale:cameraEVScale
                 )
                 for c in 0..<3 { frame.rgb[k+c]=photons[c] }
             }

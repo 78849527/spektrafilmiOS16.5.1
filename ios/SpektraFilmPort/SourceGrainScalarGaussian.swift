@@ -129,40 +129,47 @@ enum SourceGrainScalarGaussian {
         } else {
             // Exact original YVV recurrence, full-frame edge initial state.
             let (B,B1,B2,B3)=yvvCoefficients(sigma:sigma)
-            for y in 0..<height {
-                var s1=input[y*width]
-                var s2=s1,s3=s1
-                for x in 0..<width {
-                    let p=y*width+x
-                    let v=B*input[p]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=y*width+width-1
-                s1=intermediate[last];s2=s1;s3=s1
-                for x in stride(from:width-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-            }
-            for x in 0..<width {
-                var s1=intermediate[x]
-                var s2=s1,s3=s1
-                for y in 0..<height {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    input[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=(height-1)*width+x
-                s1=input[last];s2=s1;s3=s1
-                for y in stride(from:height-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*input[p]+B1*s1+B2*s2+B3*s3
-                    input[p]=v
-                    s3=s2;s2=s1;s1=v
+            try input.withUnsafeMutableBufferPointer { source in
+                try intermediate.withUnsafeMutableBufferPointer { target in
+                    let src=source.baseAddress!,tmp=target.baseAddress!
+                    for y in 0..<height {
+                        if y & 31 == 0 {try Task.checkCancellation()}
+                        var s1=src[y*width]
+                        var s2=s1,s3=s1
+                        for x in 0..<width {
+                            let p=y*width+x
+                            let v=B*src[p]+B1*s1+B2*s2+B3*s3
+                            tmp[p]=v
+                            s3=s2;s2=s1;s1=v
+                        }
+                        let last=y*width+width-1
+                        s1=tmp[last];s2=s1;s3=s1
+                        for x in stride(from:width-1,through:0,by:-1) {
+                            let p=y*width+x
+                            let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                            tmp[p]=v
+                            s3=s2;s2=s1;s1=v
+                        }
+                    }
+                    for x in 0..<width {
+                        if x & 31 == 0 {try Task.checkCancellation()}
+                        var s1=tmp[x]
+                        var s2=s1,s3=s1
+                        for y in 0..<height {
+                            let p=y*width+x
+                            let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                            src[p]=v
+                            s3=s2;s2=s1;s1=v
+                        }
+                        let last=(height-1)*width+x
+                        s1=src[last];s2=s1;s3=s1
+                        for y in stride(from:height-1,through:0,by:-1) {
+                            let p=y*width+x
+                            let v=B*src[p]+B1*s1+B2*s2+B3*s3
+                            src[p]=v
+                            s3=s2;s2=s1;s1=v
+                        }
+                    }
                 }
             }
         }

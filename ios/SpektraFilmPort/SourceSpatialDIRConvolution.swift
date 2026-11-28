@@ -392,25 +392,36 @@ enum SourceSpatialDIRConvolution {
                 // then horizontal order, Gaussian truncated to 3 sigma.
                 let kernel=weights(sigma)
                 let radius=(kernel.count-1)/2
-                for y in 0..<height {
-                    for x in 0..<width {
-                        var sum=0.0
-                        for k in -radius...radius {
-                            let yy=reflect(y+k,height)
-                            sum+=input[(yy*width+x)*3+channel] *
-                                kernel[k+radius]
+                input.withUnsafeBufferPointer { source in
+                    intermediate.withUnsafeMutableBufferPointer { target in
+                        let src=source.baseAddress!,dst=target.baseAddress!
+                        for y in 0..<height {
+                            let row=dst+y*width
+                            for x in 0..<width {row[x]=0.0}
+                            for k in -radius...radius {
+                                let sample=src+reflect(y+k,height)*width*3+channel
+                                let weight=kernel[k+radius]
+                                for x in 0..<width {row[x]+=sample[x*3]*weight}
+                            }
                         }
-                        intermediate[y*width+x]=sum
                     }
                 }
-                for y in 0..<height {
-                    for x in 0..<width {
-                        var sum=0.0
-                        for k in -radius...radius {
-                            let xx=reflect(x+k,width)
-                            sum+=intermediate[y*width+xx]*kernel[k+radius]
+                intermediate.withUnsafeBufferPointer { source in
+                    filtered.withUnsafeMutableBufferPointer { target in
+                        let src=source.baseAddress!,dst=target.baseAddress!
+                        let start=min(radius,width),end=max(start,width-radius)
+                        for y in 0..<height {
+                            let row=src+y*width,out=dst+y*width
+                            for x in 0..<width {
+                                var sum=0.0
+                                if x>=start && x<end {
+                                    for k in -radius...radius {sum+=row[x+k]*kernel[k+radius]}
+                                } else {
+                                    for k in -radius...radius {sum+=row[reflect(x+k,width)]*kernel[k+radius]}
+                                }
+                                out[x]=sum
+                            }
                         }
-                        filtered[y*width+x]=sum
                     }
                 }
                 return
@@ -418,40 +429,47 @@ enum SourceSpatialDIRConvolution {
             // Same Young-van Vliet B/B1/B2/B3 source Double coefficients
             // and replicated-edge initial states as the original yvv().
             let (B,B1,B2,B3)=yvvCoefficients(sigma:sigma)
-            for y in 0..<height {
-                var s1=input[(y*width)*3+channel]
-                var s2=s1,s3=s1
-                for x in 0..<width {
-                    let p=y*width+x
-                    let v=B*input[p*3+channel]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=y*width+width-1
-                s1=intermediate[last];s2=s1;s3=s1
-                for x in stride(from:width-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-            }
-            for x in 0..<width {
-                var s1=intermediate[x]
-                var s2=s1,s3=s1
-                for y in 0..<height {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    filtered[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=(height-1)*width+x
-                s1=filtered[last];s2=s1;s3=s1
-                for y in stride(from:height-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*filtered[p]+B1*s1+B2*s2+B3*s3
-                    filtered[p]=v
-                    s3=s2;s2=s1;s1=v
+            input.withUnsafeBufferPointer { source in
+                intermediate.withUnsafeMutableBufferPointer { scratch in
+                    filtered.withUnsafeMutableBufferPointer { target in
+                        let src=source.baseAddress!,tmp=scratch.baseAddress!,dst=target.baseAddress!
+                        for y in 0..<height {
+                            var s1=src[(y*width)*3+channel]
+                            var s2=s1,s3=s1
+                            for x in 0..<width {
+                                let p=y*width+x
+                                let v=B*src[p*3+channel]+B1*s1+B2*s2+B3*s3
+                                tmp[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                            let last=y*width+width-1
+                            s1=tmp[last];s2=s1;s3=s1
+                            for x in stride(from:width-1,through:0,by:-1) {
+                                let p=y*width+x
+                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                                tmp[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                        }
+                        for x in 0..<width {
+                            var s1=tmp[x]
+                            var s2=s1,s3=s1
+                            for y in 0..<height {
+                                let p=y*width+x
+                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                                dst[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                            let last=(height-1)*width+x
+                            s1=dst[last];s2=s1;s3=s1
+                            for y in stride(from:height-1,through:0,by:-1) {
+                                let p=y*width+x
+                                let v=B*dst[p]+B1*s1+B2*s2+B3*s3
+                                dst[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                        }
+                    }
                 }
             }
         }

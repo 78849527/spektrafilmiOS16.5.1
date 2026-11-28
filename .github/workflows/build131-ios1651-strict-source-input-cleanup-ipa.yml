@@ -1,4 +1,4 @@
-# Build161: verified full-optical production FFT/scan; independent compact H-D candidate.
+# Build161 consolidated batch: exact FFT, grain FIR/YVV, DIR and per-frame camera/print constants.
 # Build142 Swift syntax retry: five type-inferred default enum assignments use consistent surrounding spaces; reset behavior unchanged.
 # Build142: 100 exact current source factory defaults; RAW precision and user's non-destructive photo/crop/recipe preserved.
 # Build141 retry: retain Build139 1280px invariant across Swift signature formatting; source crop unchanged.
@@ -1408,7 +1408,7 @@ jobs:
           ASSET=ios/build/release/SpektraFilm-1.8.127-Build161-iOS16.5.1-UNSIGNED-UNVERIFIED.ipa
           SUM="$ASSET.sha256"
           ID=ios/build/release/verification-build161.json
-          NOTES='Build161 v1.8.127/161 iPhoneOS arm64 deployment 16.5. Scoped verified full-optical fixed-seed SciPy grain+halation cold uncropped 3024x4032 RAW dual FFT+post-diffusion scan production. Independent full-grid compact initial/corrected H-D two-worker candidate compared with verified FFT/scan reference. Other routes retain previous behavior. No relaxed budgets, altered export grid, Float32 or silent downgrade.'
+          NOTES='Build161 v1.8.127/161 iPhoneOS arm64 deployment 16.5. Scoped verified full-optical fixed-seed SciPy grain+halation cold uncropped 3024x4032 RAW dual FFT+post-diffusion scan production. Batched exact FFT reflect/padding, grain FIR/YVV/cloud, DIR and camera/print invariant constants; H-D two-worker remains diagnostic only. Other routes retain previous behavior. No relaxed budgets, altered export grid, Float32 or silent downgrade.'
           # Keep earlier Build136 release immutable. A rerun for this exact
           # SHA leaves its existing assets untouched instead of clobbering.
           if gh release view "$TAG" >/dev/null 2>&1; then
