@@ -3698,6 +3698,15 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
+            Group {
+                if filmMode {
+                    FilmCameraHome(
+                        busy:model.busy,
+                        onCapture:{if !model.busy {cameraPresented=true}},
+                        onDarkroom:{if !model.busy {rawManagerPresented=true}},
+                        onSettings:{if !model.busy {settingsPresented=true}}
+                    )
+                } else {
             FloatingEditorWorkspace(
                 model: model,
                 selectedPhoto: $selectedPhoto,
@@ -4007,6 +4016,8 @@ struct ContentView: View {
                     }
                 }
             )
+                }
+            }
             .toolbar(.hidden, for: .navigationBar)
             .onChange(of: selectedPhoto) { item in
                 model.selectFromPhotos(item)
@@ -4058,7 +4069,7 @@ struct ContentView: View {
                         } header: {
                             Text("相机")
                         } footer: {
-                            Text("仅保留取景和快门。拍摄完整 RAW，之后在暗房选择底片冲印。")
+                            Text("开启后主界面仅显示拍摄、暗房与设置。冲印成片留在 App 内，手动保存至系统相册。")
                         }
                     }
                     .navigationTitle("设置")

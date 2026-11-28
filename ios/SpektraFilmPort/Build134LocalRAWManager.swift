@@ -491,6 +491,14 @@ struct FilmDarkroomView: View {
     @State private var running=false
     @State private var progress=""
     @State private var failures:[String] = []
+    @State private var prints:[FilmPrintStore.Entry] = []
+    @State private var showPrints=false
+    @State private var viewingPrint:FilmPrintStore.Entry?
+
+    private func reloadPrints() {
+        do {prints=try FilmPrintStore.list()}
+        catch {failures.append(error.localizedDescription)}
+    }
 
     private var films:[MeasuredStock] {
         GeneratedMeasuredProfiles.entries.filter {
@@ -502,6 +510,31 @@ struct FilmDarkroomView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing:12) {
+                Picker("暗房",selection:$showPrints) {
+                    Text("底片").tag(false)
+                    Text("成片").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal,12)
+                .disabled(running)
+                if showPrints {
+                    ScrollView {
+                        if prints.isEmpty {
+                            Text("暂无成片").font(.caption).foregroundColor(.secondary)
+                                .padding(.top,40)
+                        }
+                        LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                            ForEach(prints) { print in
+                                Button {viewingPrint=print} label: {
+                                    FilmPrintImage(url:print.url,maxPixelSize:320)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("查看冲印成片")
+                            }
+                        }
+                        .padding(12)
+                    }
+                } else {
                 ScrollView {
                     LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
                         ForEach(entries) { entry in
@@ -538,6 +571,7 @@ struct FilmDarkroomView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(running || model.busy || selected.isEmpty ||
                           !films.contains(where:{$0.id == filmID}))
+                }
                 if !progress.isEmpty {Text(progress).font(.caption)}
                 if !failures.isEmpty {
                     ScrollView {
@@ -555,7 +589,11 @@ struct FilmDarkroomView: View {
                 }
             }
             .interactiveDismissDisabled(running)
+            .sheet(item:$viewingPrint) { print in
+                FilmPrintDetail(entry:print)
+            }
             .onAppear {
+                reloadPrints()
                 do {
                     entries=try Build134LocalRAWStorage.list().filter {
                         ["dng","raf"].contains($0.url.pathExtension.lowercased())
@@ -583,18 +621,20 @@ struct FilmDarkroomView: View {
                 progress="冲印 \(index+1) / \(jobs.count)"
                 do {
                     let url=entry.url
-                    let file=try await Task.detached(priority:.userInitiated) {
-                        try FilmDarkroomEngine.develop(url,filmID:stock.id,targetPaper:stock.targetPrint)
+                    _ = try await Task.detached(priority:.userInitiated) {
+                        let file=try FilmDarkroomEngine.develop(url,filmID:stock.id,targetPaper:stock.targetPrint)
+                        defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
+                        return try FilmPrintStore.archive(file)
                     }.value
-                    defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
-                    try await PhotoLibrarySaver.saveJPEG(at:file)
                     completed+=1
                     selected.remove(entry.id)
+                    reloadPrints()
                 } catch {
                     failures.append("第 \(index+1) 张："+error.localizedDescription)
                 }
             }
-            progress="已保存 \(completed) / \(jobs.count) 张至相册"
+            progress="已冲印 \(completed) / \(jobs.count) 张"
+            if completed>0 {showPrints=true}
         }
     }
 }
