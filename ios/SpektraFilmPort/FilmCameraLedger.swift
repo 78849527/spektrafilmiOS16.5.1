@@ -55,7 +55,8 @@ struct FilmCameraLedger: Codable {
         guard raw.pathExtension.lowercased() == "dng",
               name.hasPrefix("SF-RAW-"),
               !rolls.contains(where: { $0.frames.contains(name) }) else { return }
-        if current.isFull { try rewind() }
+        // Minimal mode has no capacity limit or manual roll controls.
+        rolls[rolls.count - 1].capacity = 0
         rolls[rolls.count - 1].frames.append(name)
         try persist()
     }

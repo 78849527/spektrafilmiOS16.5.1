@@ -3649,6 +3649,8 @@ struct ContentView: View {
     @State private var cameraPresented = false
     @State private var recipeLibraryPresented = false
     @State private var rawManagerPresented = false
+    @State private var settingsPresented = false
+    @AppStorage("FilmCamera.enabled") private var filmMode = false
     @State private var activeSheet: ImportSheet?
     @State private var message: String?
     @State private var pendingExport: ExportProposal?
@@ -3710,6 +3712,7 @@ struct ContentView: View {
                     guard !model.busy else { return }
                     cameraPresented = true
                 },
+                onOpenSettings: { settingsPresented = true },
                 onShareRaw: {
                     if let url = model.capturedRAWURL {
                         activeSheet = .share(url)
@@ -4043,11 +4046,33 @@ struct ContentView: View {
                         cameraPresented = false
                         model.loadCapturedPhoto(photo)
                         return nil
-                    }
+                    },
+                    filmMode:filmMode
                 )
             }
+            .sheet(isPresented:$settingsPresented) {
+                NavigationStack {
+                    Form {
+                        Section {
+                            Toggle("胶卷相机模式",isOn:$filmMode)
+                        } header: {
+                            Text("相机")
+                        } footer: {
+                            Text("仅保留取景和快门。拍摄完整 RAW，之后在暗房选择底片冲印。")
+                        }
+                    }
+                    .navigationTitle("设置")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement:.navigationBarTrailing) {
+                            Button("完成") {settingsPresented=false}
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
+            }
             .sheet(isPresented:$rawManagerPresented) {
-                Build134LocalRAWManagerView(model:model)
+                Build134LocalRAWManagerView(model:model,filmMode:filmMode)
                     .presentationDetents([.medium,.large])
                     .presentationDragIndicator(.visible)
             }

@@ -14,6 +14,7 @@ struct FloatingEditorWorkspace: View {
 
     let onOpenPhotoFile: () -> Void
     let onOpenCamera: () -> Void
+    let onOpenSettings: () -> Void
     let onShareRaw: () -> Void
     let onManageLocalRAW: () -> Void
     let onOpenLUT: () -> Void
@@ -1022,6 +1023,9 @@ struct FloatingEditorWorkspace: View {
             toolButton("camera.fill", name: "NextLevel 专业拍照并直接冲印", action: onOpenCamera)
                 .disabled(model.busy)
             Menu {
+                Button(action:onOpenSettings) {
+                    Label("设置",systemImage:"gearshape")
+                }
                 if model.capturedRAWURL != nil {
                     Button {
                         onShareRaw()
@@ -1032,7 +1036,7 @@ struct FloatingEditorWorkspace: View {
                 Button {
                     onManageLocalRAW()
                 } label: {
-                    Label("管理／删除本机 RAW",systemImage:"trash")
+                    Label("本机 RAW／暗房",systemImage:"film")
                 }
             } label: {
                 Image(systemName:"externaldrive")

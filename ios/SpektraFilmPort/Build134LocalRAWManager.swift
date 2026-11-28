@@ -329,17 +329,12 @@ private struct FilmNegativePreview: ViewModifier {
 
 struct Build134LocalRAWManagerView: View {
     @ObservedObject var model: PhotoEditorModel
+    var filmMode:Bool=false
     @Environment(\.dismiss) private var dismiss
     @State private var saved=[Build134LocalRAWStorage.Entry]()
     @State private var selected:Build134LocalRAWStorage.Entry?
     @State private var failure:String?
     @State private var filmLedger=FilmCameraLedger.load()
-    @State private var rollFilter="all"
-    @State private var showPositive=false
-    private var visibleEntries:[Build134LocalRAWStorage.Entry] {
-        if rollFilter == "all" { return saved }
-        return saved.filter { filmLedger.roll(for:$0.url)?.id.uuidString == rollFilter }
-    }
     private let columns=[
         GridItem(.flexible(),spacing:10),
         GridItem(.flexible(),spacing:10)
@@ -370,25 +365,17 @@ struct Build134LocalRAWManagerView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
+                    if !filmMode {
                     Text("先连续拍摄，再从这里选 RAW 冲印。缩略图只用于浏览；冲印仍读取完整 DNG／RAF 原片。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     Text("本机 RAW · \(saved.count) 张")
                         .font(.subheadline.weight(.semibold))
+                    }
                     if let failure {
                         Text("操作失败："+failure)
                             .font(.footnote)
                             .foregroundColor(.red)
-                    }
-                    if filmLedger.rolls.contains(where:{!$0.frames.isEmpty}) {
-                        Picker("胶卷",selection:$rollFilter) {
-                            Text("全部 RAW").tag("all")
-                            ForEach(filmLedger.rolls.filter{!$0.frames.isEmpty}) { roll in
-                                Text(roll.title+" · "+roll.counter).tag(roll.id.uuidString)
-                            }
-                        }
-                        Toggle("查看正色代理图",isOn:$showPositive)
-                            .font(.caption)
                     }
                     if saved.isEmpty {
                         Text("暂无本机 RAW。相机选择 RAW DNG，拍摄后会自动保存在这里。")
@@ -397,16 +384,12 @@ struct Build134LocalRAWManagerView: View {
                             .padding(.vertical,24)
                     }
                     LazyVGrid(columns:columns,spacing:12) {
-                        ForEach(visibleEntries) { item in
+                        ForEach(saved) { item in
                             VStack(alignment:.leading,spacing:6) {
                                 Button {openForProcessing(item)} label: {
                                     VStack(alignment:.leading,spacing:5) {
-                                        Build134RAWThumbnail(item:item,negative:!showPositive && filmLedger.roll(for:item.url) != nil)
-                                        if let roll=filmLedger.roll(for:item.url),let number=filmLedger.frameNumber(for:item.url) {
-                                            Text(roll.title+" · "+String(format:"%02d",number))
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundColor(.secondary)
-                                        }
+                                        Build134RAWThumbnail(item:item,negative:filmMode || filmLedger.roll(for:item.url) != nil)
+                                        if !filmMode {
                                         Text(item.cameraCapture ? "相机 DNG" : "导入 RAW")
                                             .font(.caption.weight(.semibold))
                                             .foregroundColor(.primary)
@@ -414,10 +397,12 @@ struct Build134LocalRAWManagerView: View {
                                             .font(.system(size:10,design:.monospaced))
                                             .lineLimit(1)
                                             .foregroundColor(.secondary)
+                                        }
                                     }
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(model.busy)
+                                if !filmMode {
                                 HStack(spacing:3) {
                                     Text(ByteCountFormatter.string(
                                         fromByteCount:item.bytes,countStyle:.file
@@ -440,6 +425,7 @@ struct Build134LocalRAWManagerView: View {
                                 }
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
+                                }
                             }
                             .padding(8)
                             .background(
@@ -451,11 +437,11 @@ struct Build134LocalRAWManagerView: View {
                 }
                 .padding(12)
             }
-            .navigationTitle("本机 RAW 素材库")
+            .navigationTitle(filmMode ? "暗房" : "本机 RAW 素材库")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.navigationBarLeading) {
-                    Button("刷新") {reload()}
+                    if !filmMode { Button("刷新") {reload()} }
                 }
                 ToolbarItem(placement:.navigationBarTrailing) {
                     Button("完成") {dismiss()}
