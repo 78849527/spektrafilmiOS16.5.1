@@ -355,17 +355,26 @@ struct OriginalSourceSciPySampler {
             throw Failure.invalid("原版 SciPy 随机场：输入数组尺寸不一致")
         }
         var engine=Self(seed:seed)
-        for i in rates.indices {
-            if i & 4095 == 0 {try Task.checkCancellation()}
-            let count=try engine.poisson(rates[i])
-            rates[i]=Double(bitPattern:UInt64(bitPattern:count))
+        // One exclusive borrow per phase; exact original single-stream
+        // order, count bit words and cancellation cadence are unchanged.
+        try rates.withUnsafeMutableBufferPointer { storage in
+            let ptr=storage.baseAddress!
+            for i in 0..<storage.count {
+                if i & 4095 == 0 {try Task.checkCancellation()}
+                let count=try engine.poisson(ptr[i])
+                ptr[i]=Double(bitPattern:UInt64(bitPattern:count))
+            }
         }
         poissonCompleted?()
-        for i in rates.indices {
-            if i & 4095 == 0 {try Task.checkCancellation()}
-            let count=try engine.binomial(Int64(bitPattern:rates[i].bitPattern),
-                                          probability:probabilities[i])
-            rates[i]=Double(bitPattern:UInt64(bitPattern:count))
+        try probabilities.withUnsafeBufferPointer { probability in
+            try rates.withUnsafeMutableBufferPointer { storage in
+                let ptr=storage.baseAddress!,p=probability.baseAddress!
+                for i in 0..<storage.count {
+                    if i & 4095 == 0 {try Task.checkCancellation()}
+                    let count=try engine.binomial(Int64(bitPattern:ptr[i].bitPattern),probability:p[i])
+                    ptr[i]=Double(bitPattern:UInt64(bitPattern:count))
+                }
+            }
         }
     }
 

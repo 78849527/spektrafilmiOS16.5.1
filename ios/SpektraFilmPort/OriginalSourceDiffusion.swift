@@ -550,17 +550,35 @@ enum OriginalSourceDiffusion {
 
     private static func fft2Prepared(_ real:inout [Double],_ imag:inout [Double],
         width:Int,height:Int,row:ExactFFTPlan,column:ExactFFTPlan,
-        blockReal:inout [Double],blockImag:inout [Double],workers:Int=1) throws {
+        blockReal:inout [Double],blockImag:inout [Double],workers:Int=1,
+        zeroTail:(first:Int,real:[Double],imag:[Double])?=nil) throws {
         let block=min(fftColumnBlock,width)
         precondition(row.n==width && column.n==height &&
                      blockReal.count==block*height && blockImag.count==block*height)
         try real.withUnsafeMutableBufferPointer { rp in
             try imag.withUnsafeMutableBufferPointer { ip in
                 let r=rp.baseAddress!,i=ip.baseAddress!
-                for y in stride(from:0,to:height,by:32) {
+                // Only forward image transforms have proven all-+0 rows
+                // beyond the reflected input. Copy the *actual transformed*
+                // zero row (including signed zeros), never assume FFT(+0)=+0.
+                let activeRows=zeroTail?.first ?? height
+                precondition(activeRows>=0 && activeRows<=height)
+                for y in stride(from:0,to:activeRows,by:32) {
                     try Task.checkCancellation()
                     transformSpans(r.advanced(by:y*width),i.advanced(by:y*width),
-                        count:min(32,height-y),step:width,plan:row,workers:workers)
+                        count:min(32,activeRows-y),step:width,plan:row,workers:workers)
+                }
+                if let zeroTail {
+                    precondition(zeroTail.real.count==width && zeroTail.imag.count==width)
+                    try zeroTail.real.withUnsafeBufferPointer { zr in
+                        try zeroTail.imag.withUnsafeBufferPointer { zi in
+                            for y in activeRows..<height {
+                                if y & 31 == 0 {try Task.checkCancellation()}
+                                r.advanced(by:y*width).update(from:zr.baseAddress!,count:width)
+                                i.advanced(by:y*width).update(from:zi.baseAddress!,count:width)
+                            }
+                        }
+                    }
                 }
                 try blockReal.withUnsafeMutableBufferPointer { br in
                     try blockImag.withUnsafeMutableBufferPointer { bi in
@@ -589,6 +607,27 @@ enum OriginalSourceDiffusion {
     }
 
     static func verifyPreparedButterfly() {
+        // Non-block-aligned active row count, rectangular grids and
+        // exact signed-zero comparison against the unshortened forward FFT.
+        for (w,h,active) in [(8,16,3),(64,128,37),(32,64,64),(16,32,0)] {
+            let row=ExactFFTPlan(w,inverse:false),column=ExactFFTPlan(h,inverse:false)
+            var r=[Double](repeating:0,count:w*h),i=r
+            for k in 0..<(active*w) {
+                r[k]=Double(k%17)-8.0
+                i[k]=k%2==0 ? -0.0 : 0.0
+            }
+            var expectedR=r,expectedI=i
+            var br=[Double](repeating:0,count:min(fftColumnBlock,w)*h),bi=br
+            try! fft2Prepared(&expectedR,&expectedI,width:w,height:h,row:row,column:column,
+                              blockReal:&br,blockImag:&bi,workers:1)
+            var zr=[Double](repeating:0,count:w),zi=zr
+            row.transform(&zr,&zi)
+            try! fft2Prepared(&r,&i,width:w,height:h,row:row,column:column,
+                              blockReal:&br,blockImag:&bi,workers:2,zeroTail:(active,zr,zi))
+            precondition(r.map{$0.bitPattern}==expectedR.map{$0.bitPattern} &&
+                         i.map{$0.bitPattern}==expectedI.map{$0.bitPattern},
+                         "Build162 exact zero-tail FFT parity differs")
+        }
         for n in [1,2,4,8,32,128,512,2048,8192,32768] {
             for inverse in [false,true] {
                 var r=(0..<n).map{Double(($0*37+13)%997)/313.0-1.0}
@@ -844,7 +883,8 @@ enum OriginalSourceDiffusion {
             }
             if let forwardRow,let forwardColumn {
                 try fft2Prepared(&ar,&ai,width:fftW,height:fftH,row:forwardRow,column:forwardColumn,
-                                 blockReal:&blockReal,blockImag:&blockImag,workers:fftWorkers)
+                                 blockReal:&blockReal,blockImag:&blockImag,workers:fftWorkers,
+                                 zeroTail:(paddedH,zr,zi))
             } else {fft2(&ar,&ai,width:fftW,height:fftH,inverse:false)}
             // The row spectra remain untouched during column transforms.
             // Reuse only when EVERY actual source kernel Double word matches
@@ -867,7 +907,16 @@ enum OriginalSourceDiffusion {
                     if let forwardRow {forwardRow.transform(&rr,&ri)}
                     else {fft1(&rr,&ri,inverse:false)}
                     let origin=y*fftW
-                    for x in 0..<fftW {kr[origin+x]=rr[x];ki[origin+x]=ri[x]}
+                    rr.withUnsafeBufferPointer { source in
+                        kr.withUnsafeMutableBufferPointer { target in
+                            target.baseAddress!.advanced(by:origin).update(from:source.baseAddress!,count:fftW)
+                        }
+                    }
+                    ri.withUnsafeBufferPointer { source in
+                        ki.withUnsafeMutableBufferPointer { target in
+                            target.baseAddress!.advanced(by:origin).update(from:source.baseAddress!,count:fftW)
+                        }
+                    }
                 }
             }
             if let forwardColumn {
