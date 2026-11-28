@@ -87,25 +87,43 @@ enum SourceGrainScalarGaussian {
             // Exact Python source order: reflect FIR vertical, horizontal.
             let kernel=weights(sigma)
             let radius=(kernel.count-1)/2
-            for y in 0..<height {
-                for x in 0..<width {
-                    var sum=0.0
-                    for k in -radius...radius {
-                        let yy=reflect(y+k,height)
-                        sum+=input[yy*width+x]*kernel[k+radius]
+            // Same per-pixel accumulation order. Hoist vertical row
+            // reflection outside the x loop; contiguous row spans allow
+            // the compiler to eliminate repeated array bounds checks.
+            try input.withUnsafeBufferPointer { source in
+                try intermediate.withUnsafeMutableBufferPointer { target in
+                    let src=source.baseAddress!,dst=target.baseAddress!
+                    for y in 0..<height {
+                        if y & 31 == 0 {try Task.checkCancellation()}
+                        let row=dst+y*width
+                        for x in 0..<width {row[x]=0.0}
+                        for k in -radius...radius {
+                            let sample=src+reflect(y+k,height)*width
+                            let weight=kernel[k+radius]
+                            for x in 0..<width {row[x]+=sample[x]*weight}
+                        }
                     }
-                    intermediate[y*width+x]=sum
                 }
             }
-            // All original input samples are now consumed.
-            for y in 0..<height {
-                for x in 0..<width {
-                    var sum=0.0
-                    for k in -radius...radius {
-                        let xx=reflect(x+k,width)
-                        sum+=intermediate[y*width+xx]*kernel[k+radius]
+            // All original input samples are now consumed. Interior
+            // samples require no reflection; small images use edge path.
+            try intermediate.withUnsafeBufferPointer { source in
+                try input.withUnsafeMutableBufferPointer { target in
+                    let src=source.baseAddress!,dst=target.baseAddress!
+                    let start=min(radius,width),end=max(start,width-radius)
+                    for y in 0..<height {
+                        if y & 31 == 0 {try Task.checkCancellation()}
+                        let row=src+y*width,out=dst+y*width
+                        for x in 0..<width {
+                            var sum=0.0
+                            if x>=start && x<end {
+                                for k in -radius...radius {sum+=row[x+k]*kernel[k+radius]}
+                            } else {
+                                for k in -radius...radius {sum+=row[reflect(x+k,width)]*kernel[k+radius]}
+                            }
+                            out[x]=sum
+                        }
                     }
-                    input[y*width+x]=sum
                 }
             }
         } else {

@@ -385,7 +385,14 @@ enum OriginalSourcePhysicalGrain {
                         try SourceGrainScalarGaussian.blurInPlace(
                             &rates,width:width,height:height,sigma:sigma,
                             intermediate:&probabilities)
-                        for p in 0..<pixels {out[p*3+ch]+=rates[p]}
+                        // All draws and filtering are complete; only
+                        // the existing channel receives this exact sum.
+                        rates.withUnsafeBufferPointer { source in
+                            out.withUnsafeMutableBufferPointer { target in
+                                let src=source.baseAddress!,dst=target.baseAddress!+ch
+                                for p in 0..<pixels {dst[p*3]+=src[p]}
+                            }
+                        }
                     } else {
                         for p in 0..<pixels {
                             if p & 4095 == 0 {try Task.checkCancellation()}
