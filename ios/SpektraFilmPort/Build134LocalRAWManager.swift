@@ -264,6 +264,7 @@ enum Build134LocalRAWStorage {
 /// is represented by an icon, not a full-size RAW decode or JPEG optical input.
 private struct Build134RAWThumbnail: View {
     let item: Build134LocalRAWStorage.Entry
+    var negative:Bool=false
     @State private var image:UIImage?
 
     private var actualAspectRatio:CGFloat {
@@ -285,6 +286,7 @@ private struct Build134RAWThumbnail: View {
             if let image {
                 Image(uiImage:image)
                     .resizable()
+                    .modifier(FilmNegativePreview(enabled:negative))
                     .scaledToFill()
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .clipped()
@@ -313,12 +315,31 @@ private struct Build134RAWThumbnail: View {
     }
 }
 
+/// Display-only approximate orange-mask negative, never an optical input.
+private struct FilmNegativePreview: ViewModifier {
+    let enabled:Bool
+    @ViewBuilder func body(content:Content) -> some View {
+        if enabled {
+            content.colorInvert().colorMultiply(Color(red:1,green:0.64,blue:0.38))
+        } else {
+            content
+        }
+    }
+}
+
 struct Build134LocalRAWManagerView: View {
     @ObservedObject var model: PhotoEditorModel
     @Environment(\.dismiss) private var dismiss
     @State private var saved=[Build134LocalRAWStorage.Entry]()
     @State private var selected:Build134LocalRAWStorage.Entry?
     @State private var failure:String?
+    @State private var filmLedger=FilmCameraLedger.load()
+    @State private var rollFilter="all"
+    @State private var showPositive=false
+    private var visibleEntries:[Build134LocalRAWStorage.Entry] {
+        if rollFilter == "all" { return saved }
+        return saved.filter { filmLedger.roll(for:$0.url)?.id.uuidString == rollFilter }
+    }
     private let columns=[
         GridItem(.flexible(),spacing:10),
         GridItem(.flexible(),spacing:10)
@@ -327,6 +348,7 @@ struct Build134LocalRAWManagerView: View {
     private func reload() {
         do {
             saved=try Build134LocalRAWStorage.list()
+            filmLedger=FilmCameraLedger.load()
             failure=nil
         } catch {
             failure=error.localizedDescription
@@ -358,6 +380,16 @@ struct Build134LocalRAWManagerView: View {
                             .font(.footnote)
                             .foregroundColor(.red)
                     }
+                    if filmLedger.rolls.contains(where:{!$0.frames.isEmpty}) {
+                        Picker("胶卷",selection:$rollFilter) {
+                            Text("全部 RAW").tag("all")
+                            ForEach(filmLedger.rolls.filter{!$0.frames.isEmpty}) { roll in
+                                Text(roll.title+" · "+roll.counter).tag(roll.id.uuidString)
+                            }
+                        }
+                        Toggle("查看正色代理图",isOn:$showPositive)
+                            .font(.caption)
+                    }
                     if saved.isEmpty {
                         Text("暂无本机 RAW。相机选择 RAW DNG，拍摄后会自动保存在这里。")
                             .font(.footnote)
@@ -365,11 +397,16 @@ struct Build134LocalRAWManagerView: View {
                             .padding(.vertical,24)
                     }
                     LazyVGrid(columns:columns,spacing:12) {
-                        ForEach(saved) { item in
+                        ForEach(visibleEntries) { item in
                             VStack(alignment:.leading,spacing:6) {
                                 Button {openForProcessing(item)} label: {
                                     VStack(alignment:.leading,spacing:5) {
-                                        Build134RAWThumbnail(item:item)
+                                        Build134RAWThumbnail(item:item,negative:!showPositive && filmLedger.roll(for:item.url) != nil)
+                                        if let roll=filmLedger.roll(for:item.url),let number=filmLedger.frameNumber(for:item.url) {
+                                            Text(roll.title+" · "+String(format:"%02d",number))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundColor(.secondary)
+                                        }
                                         Text(item.cameraCapture ? "相机 DNG" : "导入 RAW")
                                             .font(.caption.weight(.semibold))
                                             .foregroundColor(.primary)

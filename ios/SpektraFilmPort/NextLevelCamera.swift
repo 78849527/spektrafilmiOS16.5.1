@@ -494,9 +494,11 @@ struct NativeCameraScreen:View {
     let onCancel:()->Void
     /// Return an error only when the RAW archive itself failed.
     /// Non-RAW photos continue to enter the editor immediately.
-    let onCapture:(NextLevelCapturedPhoto)->String?
+    let onCapture:(NextLevelCapturedPhoto,Bool)->String?
     @StateObject private var camera=NativeCameraController()
     @State private var savedRAWCount=0
+    @AppStorage("FilmCamera.enabled") private var filmMode=false
+    @State private var filmLedger=FilmCameraLedger.load()
     var body:some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -508,7 +510,7 @@ struct NativeCameraScreen:View {
                     }
                     .disabled(camera.capturing)
                     Spacer()
-                    Text("SpektraFilm · 原生相机")
+                    Text(filmMode ? "SpektraFilm · 胶卷相机" : "SpektraFilm · 原生相机")
                         .font(.system(size:14,weight:.semibold))
                     Spacer()
                     Button {camera.toggleFlash()} label: {
@@ -520,13 +522,66 @@ struct NativeCameraScreen:View {
                               camera.format == .raw)
                 }
                 .padding(.horizontal,12)
+                Button {
+                    if filmMode {
+                        filmMode=false
+                    } else if camera.rawAvailable {
+                        camera.selectFormat(.raw)
+                        camera.selectRatio(.fourThree)
+                        filmLedger=FilmCameraLedger.load()
+                        filmMode=true
+                    }
+                } label: {
+                    Label(filmMode ? "切换数码相机" : "切换胶卷相机",
+                          systemImage:filmMode ? "camera" : "film")
+                        .font(.caption.weight(.semibold))
+                        .padding(8)
+                        .background(Color.white.opacity(0.12),in:Capsule())
+                }
+                .disabled(camera.capturing || (!filmMode && !camera.rawAvailable))
                 Spacer(minLength:0)
                 NativeCameraPreview(session:camera.session)
                     .aspectRatio(camera.ratio.portraitAspect,contentMode:.fit)
-                    .frame(maxWidth:.infinity)
+                    .frame(maxWidth:filmMode ? 210 : .infinity)
                     .clipped()
                     .background(Color.black)
+                    .overlay {
+                        if filmMode {
+                            RoundedRectangle(cornerRadius:3)
+                                .strokeBorder(Color.white.opacity(0.65),lineWidth:1)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 Spacer(minLength:0)
+                if filmMode {
+                    HStack {
+                        Text(filmLedger.current.counter)
+                            .font(.system(size:22,weight:.medium,design:.monospaced))
+                        Spacer()
+                        Menu {
+                            ForEach(FilmCameraLedger.capacities,id:\.self) { count in
+                                Button(count == 0 ? "不限张数" : "\(count) 张") {
+                                    do { try filmLedger.setCapacity(count) }
+                                    catch { camera.errorMessage=error.localizedDescription }
+                                }
+                            }
+                        } label: {
+                            Text(filmLedger.current.title)
+                        }
+                        .disabled(camera.capturing || !filmLedger.current.frames.isEmpty)
+                        Button("回卷 / 换卷") {
+                            do { try filmLedger.rewind() }
+                            catch { camera.errorMessage=error.localizedDescription }
+                        }
+                        .disabled(camera.capturing || filmLedger.current.frames.isEmpty)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal,16)
+                    if filmLedger.current.isFull {
+                        Text("胶卷已满，请回卷换卷").font(.caption)
+                    }
+                }
+                if !filmMode {
                 HStack(spacing:8) {
                     ForEach(NativeCameraRatio.allCases) { shape in
                         Button(shape.rawValue) {camera.selectRatio(shape)}
@@ -539,6 +594,7 @@ struct NativeCameraScreen:View {
                     }
                 }
                 .padding(.horizontal,16)
+                }
                 HStack(spacing:8) {
                     ForEach(NativeCameraLens.allCases) { lens in
                         if camera.availableLenses.contains(lens) {
@@ -556,6 +612,7 @@ struct NativeCameraScreen:View {
                 .padding(.horizontal,16)
                 // Build127: format controls sit directly BELOW the
                 // 0.5×/1×/tele/front lens row. Capture defaults to RAW.
+                if !filmMode {
                 HStack(spacing:8) {
                     Text("格式")
                         .font(.system(size:11,weight:.semibold))
@@ -593,22 +650,27 @@ struct NativeCameraScreen:View {
                     .disabled(camera.capturing || !camera.heicAvailable)
                 }
                 .padding(.horizontal,16)
+                }
                 HStack {
                     Spacer()
-                    Button {camera.capture()} label: {
+                    Button {
+                        if filmMode && (camera.format != .raw || filmLedger.current.isFull) { return }
+                        camera.capture()
+                    } label: {
                         Circle().strokeBorder(.white,lineWidth:5)
                             .background(Circle().fill(camera.capturing
                                 ? .gray : .white).padding(7))
                             .frame(width:74,height:74)
                     }
                     .disabled(!camera.ready || camera.capturing ||
-                              (camera.format == .raw && !camera.rawAvailable))
+                              (camera.format == .raw && !camera.rawAvailable) ||
+                              (filmMode && (camera.format != .raw || filmLedger.current.isFull)))
                     .accessibilityLabel(camera.format == .raw
                                         ? "拍摄真实 Bayer RAW DNG" : "拍摄照片")
                     Spacer()
                 }
                 if camera.format == .raw {
-                    Text(savedRAWCount == 0
+                    Text(filmMode ? "仅保存完整 RAW 底片 · 退出相机后冲印" : savedRAWCount == 0
                         ? "连续拍摄：每张完整 DNG 和缩略图会存入本机 RAW 素材库；拍摄结束点击左上角关闭。"
                         : "本次已保存 \(savedRAWCount) 张 RAW · 可继续拍摄，退出后从素材库选片冲印")
                         .font(.caption2)
@@ -618,7 +680,7 @@ struct NativeCameraScreen:View {
                 }
                 Text(camera.capturing ? "正在写入照片…" :
                      (camera.ready && camera.format == .raw && !camera.rawAvailable)
-                     ? "该镜头不支持 Bayer RAW；请换支持 RAW 的镜头，或主动选择 JPEG"
+                     ? (filmMode ? "该镜头不支持 Bayer RAW，请更换镜头" : "该镜头不支持 Bayer RAW；请换支持 RAW 的镜头，或主动选择 JPEG")
                      : camera.ready
                        ? (camera.format == .raw
                           ? "RAW 默认保存完整 DNG；画幅裁切仅作用于伴随 JPEG"
@@ -633,10 +695,11 @@ struct NativeCameraScreen:View {
         }
         .onAppear {
             camera.onCapture={ photo in
-                if let error=onCapture(photo) {
+                if let error=onCapture(photo,filmMode) {
                     camera.errorMessage="照片归档失败："+error
                 } else if photo.rawDNG != nil {
                     savedRAWCount+=1
+                    filmLedger=FilmCameraLedger.load()
                 }
             }
             camera.start()

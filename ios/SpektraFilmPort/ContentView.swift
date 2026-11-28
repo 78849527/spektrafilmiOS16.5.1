@@ -1803,7 +1803,7 @@ final class PhotoEditorModel: ObservableObject {
 
     /// Save first, edit later. Never run a full-resolution RAW decoder or
     /// mutate the current edit during a camera burst.
-    func archiveCapturedRAWForLater(_ capture:NextLevelCapturedPhoto) throws {
+    func archiveCapturedRAWForLater(_ capture:NextLevelCapturedPhoto, filmMode:Bool = false) throws {
         guard !busy,capture.format.contains("RAW"),
               let raw=capture.rawDNG,!raw.isEmpty else {
             throw ImageProcessingError.invalid(
@@ -1813,6 +1813,10 @@ final class PhotoEditorModel: ObservableObject {
         let url=try Build134LocalRAWStorage.archiveCameraRAW(
             raw:raw,companion:capture.processed
         )
+        if filmMode {
+            var ledger=FilmCameraLedger.load()
+            try ledger.record(url)
+        }
         status="RAW DNG 已保存至素材库（"+url.lastPathComponent+"）；"
             + "可继续拍摄，稍后从缩略图选择冲印。"
     }
@@ -4026,10 +4030,11 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $cameraPresented) {
                 NativeCameraScreen(
                     onCancel: { cameraPresented = false },
-                    onCapture: { photo in
+                    onCapture: { photo, filmMode in
+                        if filmMode && photo.rawDNG == nil { return "胶卷模式拒绝非 RAW 照片" }
                         if photo.rawDNG != nil {
                             do {
-                                try model.archiveCapturedRAWForLater(photo)
+                                try model.archiveCapturedRAWForLater(photo,filmMode:filmMode)
                                 return nil
                             } catch {
                                 return error.localizedDescription
