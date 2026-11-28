@@ -4072,9 +4072,14 @@ struct ContentView: View {
                 .presentationDetents([.medium])
             }
             .sheet(isPresented:$rawManagerPresented) {
-                Build134LocalRAWManagerView(model:model,filmMode:filmMode)
-                    .presentationDetents([.medium,.large])
-                    .presentationDragIndicator(.visible)
+                if filmMode {
+                    FilmDarkroomView(model:model)
+                        .presentationDetents([.large])
+                } else {
+                    Build134LocalRAWManagerView(model:model)
+                        .presentationDetents([.medium,.large])
+                        .presentationDragIndicator(.visible)
+                }
             }
             .sheet(isPresented:$recipeLibraryPresented) {
                 Build126RecipeLibraryView(

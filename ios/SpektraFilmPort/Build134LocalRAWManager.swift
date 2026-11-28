@@ -478,3 +478,123 @@ struct Build134LocalRAWManagerView: View {
         }
     }
 }
+
+
+/// Minimal darkroom: no editor settings, no preview rendering, no global
+/// stock mutations. Each frame is submitted to the existing RAW engine once.
+struct FilmDarkroomView: View {
+    @ObservedObject var model: PhotoEditorModel
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("FilmCamera.darkroomStock") private var filmID = "kodak_portra_400"
+    @State private var entries:[Build134LocalRAWStorage.Entry] = []
+    @State private var selected:Set<String> = []
+    @State private var running=false
+    @State private var progress=""
+    @State private var failures:[String] = []
+
+    private var films:[MeasuredStock] {
+        GeneratedMeasuredProfiles.entries.filter {
+            $0.medium == "film" && $0.stage == "filming" &&
+            SpectralPhysics.supportedFilmIDs.contains($0.id)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:12) {
+                ScrollView {
+                    LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                        ForEach(entries) { entry in
+                            Button {
+                                if selected.contains(entry.id) {selected.remove(entry.id)}
+                                else {selected.insert(entry.id)}
+                            } label: {
+                                Build134RAWThumbnail(item:entry,negative:true)
+                                    .overlay(alignment:.topTrailing) {
+                                        if selected.contains(entry.id) {
+                                            Image(systemName:"checkmark.circle.fill")
+                                                .foregroundColor(.white)
+                                                .padding(6)
+                                                .background(Color.black.opacity(0.65),in:Circle())
+                                                .padding(5)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(running)
+                            .accessibilityLabel(selected.contains(entry.id) ? "已选底片" : "选择底片")
+                        }
+                    }
+                    .padding(12)
+                }
+                if entries.isEmpty {Text("暂无可冲印的 DNG / RAF 底片").font(.caption)}
+                Picker("胶片",selection:$filmID) {
+                    ForEach(films) { stock in Text(stock.name).tag(stock.id) }
+                }
+                .disabled(running)
+                Button(running ? "冲印中…" : "冲印 \(selected.count) 张") {
+                    developSelected()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(running || model.busy || selected.isEmpty ||
+                          !films.contains(where:{$0.id == filmID}))
+                if !progress.isEmpty {Text(progress).font(.caption)}
+                if !failures.isEmpty {
+                    ScrollView {
+                        Text(failures.joined(separator:"\n"))
+                            .font(.caption).foregroundColor(.red)
+                    }.frame(maxHeight:100)
+                }
+            }
+            .padding(.bottom,12)
+            .navigationTitle("暗房")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.navigationBarTrailing) {
+                    Button("完成") {dismiss()}.disabled(running)
+                }
+            }
+            .interactiveDismissDisabled(running)
+            .onAppear {
+                do {
+                    entries=try Build134LocalRAWStorage.list().filter {
+                        ["dng","raf"].contains($0.url.pathExtension.lowercased())
+                    }
+                } catch { failures=[error.localizedDescription] }
+                if !films.contains(where:{$0.id == filmID}),let first=films.first {
+                    filmID=first.id
+                }
+            }
+        }
+    }
+
+    private func developSelected() {
+        guard !running,!model.busy,
+              let stock=films.first(where:{$0.id == filmID}) else {return}
+        let jobs=entries.filter {selected.contains($0.id)}
+        guard !jobs.isEmpty else {return}
+        running=true
+        model.busy=true
+        failures=[]
+        Task { @MainActor in
+            defer {running=false;model.busy=false}
+            var completed=0
+            for (index,entry) in jobs.enumerated() {
+                progress="冲印 \(index+1) / \(jobs.count)"
+                do {
+                    let url=entry.url
+                    let file=try await Task.detached(priority:.userInitiated) {
+                        try FilmDarkroomEngine.develop(url,filmID:stock.id,targetPaper:stock.targetPrint)
+                    }.value
+                    defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
+                    try await PhotoLibrarySaver.saveJPEG(at:file)
+                    completed+=1
+                    selected.remove(entry.id)
+                } catch {
+                    failures.append("第 \(index+1) 张："+error.localizedDescription)
+                }
+            }
+            progress="已保存 \(completed) / \(jobs.count) 张至相册"
+        }
+    }
+}
