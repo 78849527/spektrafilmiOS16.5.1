@@ -827,12 +827,19 @@ enum OriginalSourceDiffusion {
         for c in 0..<3 {
             try Task.checkCancellation()
             if c>0 {zero(&ar);zero(&ai)}
-            for y in 0..<paddedH {
-                if y & 31 == 0 {try Task.checkCancellation()}
-                let sy=reflect(y-r,dimension:height)
-                for x in 0..<paddedW {
-                    let sx=reflect(x-r,dimension:width)
-                    ar[y*fftW+x]=rgb[(sy*width+sx)*3+c]
+            // Exact reflect mapping: interior is contiguous; only the
+            // two margins require reflection. No additional scratch allocation.
+            try rgb.withUnsafeBufferPointer { source in
+                try ar.withUnsafeMutableBufferPointer { destination in
+                    let src=source.baseAddress!,dst=destination.baseAddress!
+                    for y in 0..<paddedH {
+                        if y & 31 == 0 {try Task.checkCancellation()}
+                        let sy=reflect(y-r,dimension:height)
+                        let row=src+sy*width*3+c,out=dst+y*fftW
+                        for x in 0..<r {out[x]=row[reflect(x-r,dimension:width)*3]}
+                        for x in 0..<width {out[x+r]=row[x*3]}
+                        for x in (r+width)..<paddedW {out[x]=row[reflect(x-r,dimension:width)*3]}
+                    }
                 }
             }
             if let forwardRow,let forwardColumn {
@@ -876,12 +883,19 @@ enum OriginalSourceDiffusion {
                                 for x in stride(from:0,to:fftW,by:block) {
                                     try Task.checkCancellation()
                                     let count=min(block,fftW-x)
-                                    for y in 0..<fftH {
+                                    // Split populated and padded rows; preserve
+                                    // the transformed zero row's exact signed bits.
+                                    for y in 0..<ks {
                                         let offset=y*fftW+x
                                         for j in 0..<count {
                                             let k=j*fftH+y
-                                            if y<ks {c[k]=kr[offset+j];d[k]=ki[offset+j]}
-                                            else {c[k]=zr[x+j];d[k]=zi[x+j]}
+                                            c[k]=kr[offset+j];d[k]=ki[offset+j]
+                                        }
+                                    }
+                                    for j in 0..<count {
+                                        let real=zr[x+j],imag=zi[x+j],base=j*fftH
+                                        for y in ks..<fftH {
+                                            c[base+y]=real;d[base+y]=imag
                                         }
                                     }
                                     transformSpans(c,d,count:count,step:fftH,plan:forwardColumn,workers:fftWorkers)
