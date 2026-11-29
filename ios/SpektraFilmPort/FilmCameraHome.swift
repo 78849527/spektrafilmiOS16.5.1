@@ -118,11 +118,17 @@ enum FilmPrintStore {
 struct FilmPrintImage: View {
     let url:URL
     let maxPixelSize:Int
+    var animateReveal=false
+    var onRevealFinished:(() -> Void)?=nil
+    @State private var revealProgress=0.0
     @State private var image:UIImage?
     var body:some View {
         Group {
             if let image {
                 Image(uiImage:image).resizable().scaledToFit()
+                    .blur(radius:animateReveal ? 22*(1-revealProgress) : 0)
+                    .opacity(animateReveal ? 0.08+0.92*revealProgress : 1)
+                    .contrast(animateReveal ? 0.65+0.35*revealProgress : 1)
             } else {
                 Rectangle().fill(Color.secondary.opacity(0.10))
                     .aspectRatio(3.0/4.0,contentMode:.fit)
@@ -134,7 +140,17 @@ struct FilmPrintImage: View {
             let loaded=await Task.detached(priority:.utility) {
                 FilmPrintStore.preview(url,maxPixelSize:maxPixelSize)
             }.value
-            if !Task.isCancelled {image=loaded}
+            guard !Task.isCancelled else {return}
+            revealProgress=0
+            image=loaded
+            if animateReveal {
+                do {
+                    try await Task.sleep(nanoseconds:150_000_000)
+                    withAnimation(.easeInOut(duration:2.5)) {revealProgress=1}
+                    try await Task.sleep(nanoseconds:2_500_000_000)
+                    onRevealFinished?()
+                } catch {}
+            }
         }
     }
 }
@@ -177,6 +193,7 @@ struct FilmPrintDetail: View {
     var startsImmersive=false
     var developing=false
     var revealingID:String?=nil
+    var onRevealFinished:((String)->Void)?=nil
     var onReturn:(() -> Void)?=nil
     @State private var revealedID:String?
     var onArchiveChanged: (() -> Void)? = nil
@@ -198,11 +215,7 @@ struct FilmPrintDetail: View {
 
     private func startReveal(_ id:String) {
         if let index=batchEntries.firstIndex(where:{$0.id==id}) {resultIndex=index}
-        revealedID=nil
-        Task { @MainActor in
-            await Task.yield()
-            withAnimation(.easeInOut(duration:2.5)) {revealedID=id}
-        }
+
     }
 
     var body:some View {
@@ -217,11 +230,8 @@ struct FilmPrintDetail: View {
                 TabView(selection:$resultIndex) {
                     ForEach((batchEntries.isEmpty ? [entry] : batchEntries).indices,id:\.self) { index in
                         let item=(batchEntries.isEmpty ? [entry] : batchEntries)[index]
-                        FilmPrintImage(url:(editedEntries[item.id] ?? item).url,maxPixelSize:1600)
+                        FilmPrintImage(url:(editedEntries[item.id] ?? item).url,maxPixelSize:1600,animateReveal:revealingID==item.id,onRevealFinished:{onRevealFinished?(item.id)})
                             .frame(maxWidth:.infinity,maxHeight:.infinity)
-                            .blur(radius:revealingID==item.id && revealedID != item.id ? 22 : 0)
-                            .opacity(revealingID==item.id && revealedID != item.id ? 0.08 : 1)
-                            .contrast(revealingID==item.id && revealedID != item.id ? 0.65 : 1)
                             .contentShape(Rectangle())
                             .onTapGesture {if !saving && !model.busy {immersive.toggle()}}
                             .tag(index)
