@@ -175,6 +175,10 @@ struct FilmPrintDetail: View {
     var batchEntries:[FilmPrintStore.Entry] = []
     var archiveBrowsing=false
     var startsImmersive=false
+    var developing=false
+    var revealingID:String?=nil
+    var onReturn:(() -> Void)?=nil
+    @State private var revealedID:String?
     var onArchiveChanged: (() -> Void)? = nil
     @State private var immersive=false
     @State private var didInitializeViewer=false
@@ -192,11 +196,20 @@ struct FilmPrintDetail: View {
     @State private var message:String?
     private let gold=Color(red:0.86,green:0.73,blue:0.48)
 
+    private func startReveal(_ id:String) {
+        if let index=batchEntries.firstIndex(where:{$0.id==id}) {resultIndex=index}
+        revealedID=nil
+        Task { @MainActor in
+            await Task.yield()
+            withAnimation(.easeInOut(duration:2.5)) {revealedID=id}
+        }
+    }
+
     var body:some View {
         NavigationStack {
             VStack(spacing:16) {
                 if !immersive { HStack {
-                    Text(archiveBrowsing || batchEntries.isEmpty ? "PRINT ARCHIVE" : "DEVELOPED").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
+                    Text(developing ? "DEVELOPING" : (archiveBrowsing || batchEntries.isEmpty ? "PRINT ARCHIVE" : "DEVELOPED")).font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
                     Spacer()
                     Text(activeEntry.recipe == nil ? "原尺寸成片" : "快速冲印预览").font(.caption2).foregroundColor(.secondary)
                 }.padding(.top,12) }
@@ -206,6 +219,9 @@ struct FilmPrintDetail: View {
                         let item=(batchEntries.isEmpty ? [entry] : batchEntries)[index]
                         FilmPrintImage(url:(editedEntries[item.id] ?? item).url,maxPixelSize:1600)
                             .frame(maxWidth:.infinity,maxHeight:.infinity)
+                            .blur(radius:revealingID==item.id && revealedID != item.id ? 22 : 0)
+                            .opacity(revealingID==item.id && revealedID != item.id ? 0.08 : 1)
+                            .contrast(revealingID==item.id && revealedID != item.id ? 0.65 : 1)
                             .contentShape(Rectangle())
                             .onTapGesture {if !saving && !model.busy {immersive.toggle()}}
                             .tag(index)
@@ -218,7 +234,8 @@ struct FilmPrintDetail: View {
                 .background(Color.black)
                 Spacer(minLength:0)
                 if !immersive {
-                if batchEntries.count > 1 {
+                VStack(spacing:12) {
+                if batchEntries.count > 1 || onReturn != nil {
                     HStack {
                         Button {resultIndex -= 1} label: {Image(systemName:"chevron.left").frame(width:44,height:44)}
                             .disabled(saving || model.busy || resultIndex==0)
@@ -232,9 +249,8 @@ struct FilmPrintDetail: View {
                 if activeEntry.recipe != nil {
                     Text("保存时从原始 RAW 重新执行全像素精细冲印").font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
                 }
-                if saving {
-                    ProgressView("正在原尺寸完整冲印…")
-                }
+                Text(developing ? "显影中 · 影像逐渐浮现" : (saving ? "正在原尺寸完整冲印…" : "显影完成"))
+                    .font(.caption).foregroundColor(.secondary)
                 Button(saving ? "完整冲印中…" : "保存到系统相册") {
                     guard !saving,!model.busy else {return}
                     let exportEntry=activeEntry
@@ -274,15 +290,17 @@ struct FilmPrintDetail: View {
                     .disabled(saving || model.busy)
                 }.buttonStyle(.bordered)
                 if !archiveBrowsing && !batchEntries.isEmpty {
-                    Button("更换胶卷 / 底片，再次冲印") {dismiss()}
+                    Button("更换胶卷 / 底片，再次冲印") {if let onReturn {onReturn()} else {dismiss()}}
                         .buttonStyle(.bordered)
                         .disabled(saving || model.busy)
                 }
+                }.opacity(developing ? 0 : 1).allowsHitTesting(!developing)
+                .animation(.easeInOut(duration:0.35),value:developing)
                 }
             }.padding(.bottom,immersive ? 0 : 16)
             .padding(.horizontal,immersive ? 0 : 16)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .background(Color.black.ignoresSafeArea())
+            .background(LinearGradient(colors:[onReturn != nil ? Color(red:0.22,green:0.035,blue:0.035) : Color.black,Color.black],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
             .tint(gold)
             .preferredColorScheme(.dark)
             .navigationTitle(archiveBrowsing || batchEntries.isEmpty ? "成片" : "显影完成")
@@ -291,7 +309,7 @@ struct FilmPrintDetail: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
-                    Button(archiveBrowsing || batchEntries.isEmpty ? "完成" : "返回冲印房") {dismiss()}.disabled(saving || model.busy)
+                    Button(archiveBrowsing || batchEntries.isEmpty ? "完成" : "返回冲印房") {if let onReturn {onReturn()} else {dismiss()}}.disabled(saving || model.busy)
                 }
             }
             .onAppear {
@@ -299,9 +317,13 @@ struct FilmPrintDetail: View {
                     resultIndex=batchEntries.firstIndex(where:{$0.id==entry.id}) ?? 0
                     immersive=startsImmersive
                     didInitializeViewer=true
+                    if let revealingID {startReveal(revealingID)}
                 }
             }
-            .interactiveDismissDisabled(saving)
+            .onChange(of:revealingID) { id in
+                if let id {startReveal(id)}
+            }
+            .interactiveDismissDisabled(saving || developing)
             .fullScreenCover(item:$editingEntry,onDismiss:{
                 if let previousFilm {UserDefaults.standard.set(previousFilm,forKey:"compactFilmStock")}
                 else {UserDefaults.standard.removeObject(forKey:"compactFilmStock")}
