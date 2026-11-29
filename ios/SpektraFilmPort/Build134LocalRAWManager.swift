@@ -486,6 +486,9 @@ struct FilmDarkroomView: View {
     @ObservedObject var model: PhotoEditorModel
     @Environment(\.dismiss) private var dismiss
     @AppStorage("FilmCamera.darkroomStock") private var filmID = "kodak_portra_400"
+    @AppStorage("FilmCamera.darkroomPaper") private var chosenPaper = "auto"
+    private let gold=Color(red:0.86,green:0.73,blue:0.48)
+    private let panel=Color(red:0.13,green:0.10,blue:0.10)
     @State private var entries:[Build134LocalRAWStorage.Entry] = []
     @State private var ledger=FilmCameraLedger.load()
     @State private var rollFilter="all"
@@ -540,6 +543,15 @@ struct FilmDarkroomView: View {
     var body:some View {
         NavigationStack {
             VStack(spacing:12) {
+                HStack {
+                    VStack(alignment:.leading,spacing:4) {
+                        Text("DARKROOM").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
+                        Text(showPrints ? "成片档案" : "选择底片").font(.title2.weight(.semibold))
+                    }
+                    Spacer()
+                    Text(showPrints ? "\(prints.count) 张成片" : "\(entries.count) 张 RAW")
+                        .font(.caption.monospacedDigit()).foregroundColor(gold)
+                }.padding(.horizontal,16).padding(.top,10)
                 Picker("暗房",selection:$showPrints) {
                     Text("底片").tag(false)
                     Text("成片").tag(true)
@@ -548,7 +560,12 @@ struct FilmDarkroomView: View {
                 .padding(.horizontal,12)
                 .disabled(running || model.busy)
                 if showPrints {printGrid} else {negativeGrid}
-                if !progress.isEmpty {Text(progress).font(.caption)}
+                if !progress.isEmpty {
+                    HStack(spacing:8) {
+                        if running {ProgressView().tint(gold)}
+                        Text(progress).font(.caption).foregroundColor(gold)
+                    }.padding(8)
+                }
                 if !failures.isEmpty {
                     ScrollView {
                         Text(failures.joined(separator:"\n"))
@@ -557,13 +574,19 @@ struct FilmDarkroomView: View {
                 }
             }
             .padding(.bottom,12)
-            .navigationTitle("暗房")
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .background(LinearGradient(colors:[Color(red:0.15,green:0.035,blue:0.035),Color.black,Color.black],startPoint:.top,endPoint:.bottom).ignoresSafeArea())
+            .tint(gold)
+            .navigationTitle("冲印房")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Color.black,for:.navigationBar)
+            .toolbarBackground(.visible,for:.navigationBar)
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
                     Button("完成") {dismiss()}.disabled(running || model.busy)
                 }
             }
+            .preferredColorScheme(.dark)
             .interactiveDismissDisabled(running || model.busy)
             .sheet(item:$viewingPrint) { print in
                 FilmPrintDetail(entry:print,model:model)
@@ -588,6 +611,7 @@ struct FilmDarkroomView: View {
             .onAppear {
                 reload()
                 if !films.contains(where:{$0.id==filmID}),let first=films.first {filmID=first.id}
+                if chosenPaper != "auto" && !SpectralPhysics.supportedPaperIDs.contains(chosenPaper) {chosenPaper="auto"}
             }
         }
     }
@@ -602,6 +626,10 @@ struct FilmDarkroomView: View {
                     VStack(spacing:4) {
                         Button {viewingPrint=print} label: {
                             FilmPrintImage(url:print.url,maxPixelSize:320)
+                                .frame(maxWidth:.infinity)
+                                .clipShape(RoundedRectangle(cornerRadius:4))
+                                .padding(5)
+                                .background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:8))
                         }
                         .buttonStyle(.plain)
                         Button(role:.destructive) {deletion = .print(print)} label: {
@@ -624,6 +652,11 @@ struct FilmDarkroomView: View {
                     Text("未分卷").tag("unassigned")
                 }
                 .onChange(of:rollFilter) {_ in selected.removeAll()}
+                Spacer()
+                Button(selected.count == visibleEntries.count && !visibleEntries.isEmpty ? "取消全选" : "全选") {
+                    if selected.count == visibleEntries.count {selected.removeAll()}
+                    else {selected=Set(visibleEntries.map(\.id))}
+                }.font(.caption).disabled(visibleEntries.isEmpty)
                 Menu {
                     Button("新建胶卷") {
                         do {try ledger.rewind();rollFilter=ledger.current.id.uuidString}
@@ -646,10 +679,13 @@ struct FilmDarkroomView: View {
                             else {selected.insert(entry.id)}
                         } label: {
                             Build134RAWThumbnail(item:entry,negative:true)
+                                .padding(6)
+                                .background(panel,in:RoundedRectangle(cornerRadius:8))
+                                .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(selected.contains(entry.id) ? gold : Color.white.opacity(0.10),lineWidth:selected.contains(entry.id) ? 2 : 1))
                                 .overlay(alignment:.topTrailing) {
                                     if selected.contains(entry.id) {
                                         Image(systemName:"checkmark.circle.fill")
-                                            .foregroundColor(.white)
+                                            .foregroundColor(gold)
                                             .padding(6)
                                             .background(Color.black.opacity(0.65),in:Circle())
                                             .padding(5)
@@ -662,9 +698,27 @@ struct FilmDarkroomView: View {
                     }
                 }.padding(12)
             }
-            Picker("胶片型号",selection:$filmID) {
-                ForEach(films) { stock in Text(stock.name).tag(stock.id) }
-            }
+            VStack(spacing:8) {
+                HStack {
+                    Label("胶卷",systemImage:"film").font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Picker("胶片型号",selection:$filmID) {
+                        ForEach(films) { stock in Text(stock.name).tag(stock.id) }
+                    }.labelsHidden()
+                }
+                Divider()
+                HStack {
+                    Label("相纸",systemImage:"photo").font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Picker("相纸",selection:$chosenPaper) {
+                        Text("胶卷默认").tag("auto")
+                        ForEach(SpectralPhysics.supportedPaperIDs.sorted(),id:\.self) { id in
+                            Text(GeneratedMeasuredProfiles.entries.first(where:{$0.id==id})?.name ?? id).tag(id)
+                        }
+                    }.labelsHidden()
+                }
+            }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:12))
+            .padding(.horizontal,16)
             .disabled(running || model.busy)
             HStack {
                 Button(role:.destructive) {
@@ -672,8 +726,14 @@ struct FilmDarkroomView: View {
                 } label: {Label("删除",systemImage:"trash")}
                 .disabled(running || model.busy || selected.isEmpty)
                 Spacer()
-                Button(running ? "冲印中…" : "冲印 \(selected.count) 张") {developSelected()}
+                Button {developSelected()} label: {
+                    VStack(spacing:3) {
+                        Text(running ? "冲印中…" : "快速冲印 · \(selected.count) 张").font(.subheadline.weight(.semibold))
+                        Text("精细算法 · 预览尺寸").font(.caption2)
+                    }.frame(maxWidth:.infinity).padding(.vertical,4)
+                }
                     .buttonStyle(.borderedProminent)
+                    .foregroundColor(.black)
                     .disabled(running || model.busy || selected.isEmpty ||
                               !films.contains(where:{$0.id==filmID}))
             }.padding(.horizontal,16)
@@ -704,9 +764,9 @@ struct FilmDarkroomView: View {
               let stock=films.first(where:{$0.id==filmID}) else {return}
         let jobs=visibleEntries.filter {selected.contains($0.id)}
         guard !jobs.isEmpty else {return}
-        let paperID=stock.targetPrint.flatMap {
+        let paperID=SpectralPhysics.supportedPaperIDs.contains(chosenPaper) ? chosenPaper : (stock.targetPrint.flatMap {
             SpectralPhysics.supportedPaperIDs.contains($0) ? $0 : nil
-        } ?? "kodak_portra_endura"
+        } ?? "kodak_portra_endura")
         running=true
         model.busy=true
         failures=[]
