@@ -500,51 +500,65 @@ struct NativeCameraScreen:View {
     let filmMode:Bool
     var onFilmSettings:(()->Void)? = nil
     private var minimalFilmCamera:some View {
-        VStack(spacing:0) {
-            HStack {
-                Button(action:onCancel) {
-                    Image(systemName:"film").frame(width:44,height:44)
-                }
-                .disabled(camera.capturing)
-                .accessibilityLabel("暗房")
-                Spacer()
-                if let onFilmSettings {
-                    Button(action:onFilmSettings) {
-                        Image(systemName:"gearshape").frame(width:44,height:44)
+        let gold=Color(red:0.86,green:0.73,blue:0.48)
+        return GeometryReader { geometry in
+            VStack(spacing:12) {
+                HStack {
+                    VStack(alignment:.leading,spacing:3) {
+                        Text("SPEKTRAFILM").font(.system(size:12,weight:.semibold,design:.monospaced)).tracking(3)
+                        Text("胶卷相机").font(.caption2).foregroundColor(gold)
                     }
-                    .disabled(camera.capturing)
-                    .accessibilityLabel("设置")
+                    Spacer()
+                    Text("RAW").font(.system(size:11,weight:.semibold,design:.monospaced))
+                        .foregroundColor(gold).padding(.horizontal,10).padding(.vertical,6)
+                        .overlay(Capsule().strokeBorder(gold.opacity(0.65),lineWidth:1))
+                    if let onFilmSettings {
+                        Button(action:onFilmSettings) {
+                            Image(systemName:"gearshape").frame(width:44,height:44)
+                        }.disabled(camera.capturing).accessibilityLabel("设置")
+                    }
                 }
+                Spacer(minLength:0)
+                NativeCameraPreview(session:camera.session)
+                    .aspectRatio(3.0/4.0,contentMode:.fit)
+                    .frame(width:min(max(1,geometry.size.width-32),max(1,(geometry.size.height-205)*0.75)))
+                    .clipped()
+                    .overlay(Rectangle().strokeBorder(gold.opacity(0.65),lineWidth:1).allowsHitTesting(false))
+                    .accessibilityLabel("胶卷取景框")
+                Spacer(minLength:0)
+                HStack {
+                    Button(action:onCancel) {
+                        VStack(spacing:5) {
+                            Image(systemName:"film").font(.system(size:24))
+                            Text("冲印房").font(.caption2)
+                        }.frame(width:78,height:70)
+                    }.disabled(camera.capturing).accessibilityLabel("进入冲印房")
+                    Spacer()
+                    Button {
+                        guard camera.format == .raw,camera.rawAvailable else {return}
+                        camera.capture()
+                    } label: {
+                        Circle().strokeBorder(gold,lineWidth:2)
+                            .background(Circle().fill(camera.capturing ? Color.gray : Color.white).padding(7))
+                            .frame(width:76,height:76)
+                    }
+                    .disabled(!camera.ready || camera.capturing || !camera.rawAvailable || camera.format != .raw)
+                    .accessibilityLabel("拍摄 RAW")
+                    Spacer()
+                    VStack(spacing:5) {
+                        Text(String(format:"%02d",savedRAWCount)).font(.system(size:22,weight:.medium,design:.monospaced))
+                        Text("本次拍摄").font(.caption2)
+                    }.foregroundColor(gold).frame(width:78,height:70)
+                }
+                Text(camera.capturing ? "正在保存底片…" : !camera.ready ? "正在启动相机…" : !camera.rawAvailable ? "当前设备不支持 Bayer RAW" : "RAW DNG · 原始底片")
+                    .font(.caption2).foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
             }
-            Spacer()
-            NativeCameraPreview(session:camera.session)
-                .aspectRatio(3.0/4.0,contentMode:.fit)
-                .frame(maxWidth:210)
-                .clipped()
-                .overlay(Rectangle().strokeBorder(Color.white.opacity(0.7),lineWidth:1)
-                    .allowsHitTesting(false))
-                .accessibilityLabel("胶卷取景框")
-            Spacer()
-            Button {
-                guard camera.format == .raw,camera.rawAvailable else {return}
-                camera.capture()
-            } label: {
-                Circle().strokeBorder(.white,lineWidth:4)
-                    .background(Circle().fill(camera.capturing ? .gray : .white).padding(7))
-                    .frame(width:74,height:74)
-            }
-            .disabled(!camera.ready || camera.capturing || !camera.rawAvailable || camera.format != .raw)
-            .accessibilityLabel("拍摄 RAW")
-            .padding(.bottom,28)
-            if camera.ready && !camera.rawAvailable {
-                Text("当前设备不支持 Bayer RAW")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
+            .padding(.horizontal,16)
+            .padding(.vertical,10)
         }
         .foregroundColor(.white)
-        .padding(.horizontal,16)
-        .padding(.vertical,12)
+        .tint(gold)
     }
 
     var body:some View {
