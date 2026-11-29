@@ -2,7 +2,9 @@ import Foundation
 
 /// Isolated immutable darkroom preset. No editor UserDefaults are changed.
 enum FilmDarkroomEngine {
-    static func develop(_ url:URL,filmID:String,targetPaper:String?) throws -> URL {
+    static let previewLongEdge=960
+
+    static func develop(_ url:URL,filmID:String,targetPaper:String?,quick:Bool=false) throws -> URL {
         guard Build134LocalRAWStorage.isManaged(url),
               let kind=try Build79RAWSignature.probeFile(url),
               kind == .dng || kind == .raf else {
@@ -21,16 +23,24 @@ enum FilmDarkroomEngine {
         settings.sourceGrain.numbaSeed=8888
         settings.filmHalation.active=true
         try settings.validate()
-        return try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:"film_darkroom_export") {
+        return try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:quick ? "film_darkroom_preview" : "film_darkroom_export") {
             try autoreleasepool {
                 P1OriginalRawACESIngress.clearAllInputCaches(reason:"film_darkroom")
                 PhotoProcessor.clearTransientCaches()
                 defer {P1OriginalRawACESIngress.clearAllInputCaches(reason:"film_darkroom_finished")}
                 // The existing RAW candidate enforces full native geometry
                 // and dynamic physical memory admission before optical work.
-                let frame=try P1OriginalRawACESIngress.developSourceCandidate(
-                    url,opticalSettings:settings,crop:nil
-                )
+                let frame:OriginalSourcePixelIO.Frame
+                if quick {
+                    // Linear ACES16 reduction BEFORE original Float64 optical work.
+                    frame=try P1OriginalRawACESIngress.developPreviewCandidate(
+                        url,opticalSettings:settings,maxLongEdge:previewLongEdge
+                    )
+                } else {
+                    frame=try P1OriginalRawACESIngress.developSourceCandidate(
+                        url,opticalSettings:settings,crop:nil
+                    )
+                }
                 // The existing Float64 frame is already resident. Admit
                 // the additional native JPEG packing/encoding allocation.
                 let plan=try SafeExportResolution.plan(

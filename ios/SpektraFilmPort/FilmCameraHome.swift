@@ -3,66 +3,18 @@ import SwiftUI
 import UIKit
 import ImageIO
 
-/// The film-mode root is separate from the professional editor.
-struct FilmCameraHome: View {
-    let busy:Bool
-    let onCapture:()->Void
-    let onDarkroom:()->Void
-    let onSettings:()->Void
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing:24) {
-                HStack {
-                    Spacer()
-                    Button(action:onSettings) {
-                        Image(systemName:"gearshape").font(.system(size:22))
-                            .frame(width:48,height:48)
-                    }
-                    .accessibilityLabel("设置")
-                    .disabled(busy)
-                }
-                Spacer()
-                Text("SPEKTRAFILM")
-                    .font(.system(size:15,weight:.medium,design:.monospaced))
-                    .tracking(4)
-                    .foregroundColor(.white.opacity(0.65))
-                Button(action:onCapture) {
-                    VStack(spacing:14) {
-                        Image(systemName:"viewfinder")
-                            .font(.system(size:62,weight:.ultraLight))
-                        Text("拍摄").font(.system(size:18,weight:.medium))
-                    }
-                    .frame(maxWidth:.infinity,minHeight:184)
-                    .background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
-                }
-                Button(action:onDarkroom) {
-                    HStack(spacing:12) {
-                        Image(systemName:"film")
-                        Text("暗房")
-                    }
-                    .font(.system(size:17,weight:.medium))
-                    .frame(maxWidth:.infinity,minHeight:64)
-                    .background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
-                }
-                Spacer()
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(.white)
-            .padding(.horizontal,30)
-            .padding(.vertical,12)
-            .disabled(busy)
-        }
-    }
-}
-
-/// Durable, full-resolution rendered JPEGs, separate from RAW and temporary
-/// exports. Move the exact bytes rather than decoding and re-encoding.
+/// Durable previews with a recipe pointing to the original managed RAW.
 enum FilmPrintStore {
-    struct Entry: Identifiable {
+    struct Recipe:Codable {
+        let rawName:String
+        let filmID:String
+        let paperID:String
+        let presetVersion:Int
+    }
+    struct Entry:Identifiable {
         let url:URL
         let date:Date
+        let recipe:Recipe?
         var id:String {url.lastPathComponent}
     }
 
@@ -74,8 +26,11 @@ enum FilmPrintStore {
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
         return folder
     }
+    private static func metadata(_ url:URL)->URL {
+        url.deletingPathExtension().appendingPathExtension("json")
+    }
 
-    static func archive(_ temporary:URL) throws -> URL {
+    static func archive(_ temporary:URL,recipe:Recipe) throws -> Entry {
         guard Build98ExportTemporaryFiles.isOwnedExport(temporary),
               ["jpg","jpeg"].contains(temporary.pathExtension.lowercased()),
               let values=try? temporary.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
@@ -84,20 +39,55 @@ enum FilmPrintStore {
             throw Build134LocalRAWStorage.Failure.invalid("未生成有效 JPEG 成片")
         }
         let target=try directory().appendingPathComponent(UUID().uuidString+".jpg")
-        try FileManager.default.moveItem(at:temporary,to:target)
-        return target
+        // Write recipe first so a crash cannot leave a low-res JPEG mistaken
+        // for a legacy full-resolution print.
+        try JSONEncoder().encode(recipe).write(to:metadata(target),options:.atomic)
+        do {try FileManager.default.moveItem(at:temporary,to:target)}
+        catch {
+            try? FileManager.default.removeItem(at:metadata(target))
+            throw error
+        }
+        return Entry(url:target,date:Date(),recipe:recipe)
     }
 
     static func list() throws -> [Entry] {
         let keys:Set<URLResourceKey>=[.isRegularFileKey,.isSymbolicLinkKey,.creationDateKey,.contentModificationDateKey]
         let files=try FileManager.default.contentsOfDirectory(at:directory(),includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles])
-        return files.compactMap { url in
+        return try files.compactMap { url -> Entry? in
             guard url.pathExtension.lowercased()=="jpg",
                   UUID(uuidString:url.deletingPathExtension().lastPathComponent) != nil,
                   let v=try? url.resourceValues(forKeys:keys),
                   v.isRegularFile == true,v.isSymbolicLink != true else {return nil}
-            return Entry(url:url,date:v.creationDate ?? v.contentModificationDate ?? .distantPast)
+            let sidecar=metadata(url)
+            let recipe:Recipe?
+            if FileManager.default.fileExists(atPath:sidecar.path) {
+                // Corrupt preview metadata must never authorize export of
+                // the low-resolution JPEG as an original-size photograph.
+                recipe=try JSONDecoder().decode(Recipe.self,from:Data(contentsOf:sidecar))
+            } else {recipe=nil}
+            return Entry(url:url,date:v.creationDate ?? v.contentModificationDate ?? .distantPast,recipe:recipe)
         }.sorted { $0.date > $1.date }
+    }
+
+    static func delete(_ entry:Entry) throws {
+        guard try list().contains(where:{$0.url.standardizedFileURL == entry.url.standardizedFileURL}) else {
+            throw Build134LocalRAWStorage.Failure.invalid("成片不存在或不属于 App")
+        }
+        try FileManager.default.removeItem(at:entry.url)
+        let sidecar=metadata(entry.url)
+        if FileManager.default.fileExists(atPath:sidecar.path) {
+            try FileManager.default.removeItem(at:sidecar)
+        }
+    }
+
+    static func fullExport(_ entry:Entry) throws -> URL {
+        guard let recipe=entry.recipe,recipe.presetVersion==1 else {
+            throw Build134LocalRAWStorage.Failure.invalid("当前成片没有可用的完整冲印配方")
+        }
+        guard let original=try Build134LocalRAWStorage.list().first(where:{$0.url.lastPathComponent == recipe.rawName}) else {
+            throw Build134LocalRAWStorage.Failure.invalid("原始底片已删除，无法完整冲印；预览仍然保留")
+        }
+        return try FilmDarkroomEngine.develop(original.url,filmID:recipe.filmID,targetPaper:recipe.paperID,quick:false)
     }
 
     static func preview(_ url:URL,maxPixelSize:Int) -> UIImage? {
@@ -112,7 +102,6 @@ enum FilmPrintStore {
     }
 }
 
-/// Display-only bounded thumbnails; Photos export uses the full stored file.
 struct FilmPrintImage: View {
     let url:URL
     let maxPixelSize:Int
@@ -137,8 +126,34 @@ struct FilmPrintImage: View {
     }
 }
 
+/// Deliberate visual development AFTER the actual quick optical job returns.
+/// The effect is display-only, never baked into the saved preview or RAW.
+struct FilmDevelopReveal:View {
+    let entry:FilmPrintStore.Entry
+    @State private var revealed=false
+    var body:some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing:18) {
+                if let image=UIImage(contentsOfFile:entry.url.path) {
+                    Image(uiImage:image).resizable().scaledToFit()
+                        .blur(radius:revealed ? 0 : 22)
+                        .opacity(revealed ? 1 : 0.08)
+                        .padding(24)
+                }
+                Text("显影中").font(.caption).foregroundColor(.white.opacity(0.65))
+            }
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration:2.5)) {revealed=true}
+        }
+        .accessibilityLabel("显影中")
+    }
+}
+
 struct FilmPrintDetail: View {
     let entry:FilmPrintStore.Entry
+    @ObservedObject var model:PhotoEditorModel
     @Environment(\.dismiss) private var dismiss
     @State private var saving=false
     @State private var message:String?
@@ -150,19 +165,32 @@ struct FilmPrintDetail: View {
                 FilmPrintImage(url:entry.url,maxPixelSize:1600)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                 Spacer(minLength:0)
-                Button(saving ? "保存中…" : "保存到系统相册") {
-                    guard !saving else {return}
+                if saving {
+                    ProgressView("正在原尺寸完整冲印…")
+                }
+                Button(saving ? "完整冲印中…" : "保存到系统相册") {
+                    guard !saving,!model.busy else {return}
                     saving=true
+                    model.busy=true
                     Task { @MainActor in
-                        defer {saving=false}
+                        defer {saving=false;model.busy=false}
                         do {
-                            try await PhotoLibrarySaver.saveJPEG(at:entry.url)
-                            message="已保存到系统相册"
+                            if entry.recipe != nil {
+                                let file=try await Task.detached(priority:.userInitiated) {
+                                    try FilmPrintStore.fullExport(entry)
+                                }.value
+                                defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
+                                try await PhotoLibrarySaver.saveJPEG(at:file)
+                            } else {
+                                // Older Build162.1 prints already used original-size optics.
+                                try await PhotoLibrarySaver.saveJPEG(at:entry.url)
+                            }
+                            message="完整成片已保存到系统相册"
                         } catch {message=error.localizedDescription}
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(saving)
+                .disabled(saving || model.busy)
                 .padding(.bottom,16)
             }
             .padding(.horizontal,12)

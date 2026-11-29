@@ -487,6 +487,8 @@ struct FilmDarkroomView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("FilmCamera.darkroomStock") private var filmID = "kodak_portra_400"
     @State private var entries:[Build134LocalRAWStorage.Entry] = []
+    @State private var ledger=FilmCameraLedger.load()
+    @State private var rollFilter="all"
     @State private var selected:Set<String> = []
     @State private var running=false
     @State private var progress=""
@@ -494,10 +496,17 @@ struct FilmDarkroomView: View {
     @State private var prints:[FilmPrintStore.Entry] = []
     @State private var showPrints=false
     @State private var viewingPrint:FilmPrintStore.Entry?
-
-    private func reloadPrints() {
-        do {prints=try FilmPrintStore.list()}
-        catch {failures.append(error.localizedDescription)}
+    @State private var revealing:FilmPrintStore.Entry?
+    @State private var deletion:Deletion?
+    private enum Deletion:Identifiable {
+        case raw([Build134LocalRAWStorage.Entry])
+        case print(FilmPrintStore.Entry)
+        var id:String {
+            switch self {
+            case .raw(let items):return "raw-"+items.map(\.id).joined(separator:",")
+            case .print(let entry):return "print-"+entry.id
+            }
+        }
     }
 
     private var films:[MeasuredStock] {
@@ -506,8 +515,29 @@ struct FilmDarkroomView: View {
             SpectralPhysics.supportedFilmIDs.contains($0.id)
         }
     }
+    private var visibleEntries:[Build134LocalRAWStorage.Entry] {
+        if rollFilter=="all" {return entries}
+        if rollFilter=="unassigned" {return entries.filter{ledger.roll(for:$0.url)==nil}}
+        return entries.filter {ledger.roll(for:$0.url)?.id.uuidString==rollFilter}
+    }
+    private func reloadPrints() {
+        do {prints=try FilmPrintStore.list()}
+        catch {failures.append(error.localizedDescription)}
+    }
+    private func reload() {
+        do {
+            entries=try Build134LocalRAWStorage.list().filter {
+                ["dng","raf"].contains($0.url.pathExtension.lowercased())
+            }
+            ledger=FilmCameraLedger.load()
+            selected.formIntersection(Set(entries.map(\.id)))
+            if rollFilter != "all" && rollFilter != "unassigned" &&
+                !ledger.rolls.contains(where:{$0.id.uuidString==rollFilter}) {rollFilter="all"}
+        } catch {failures.append(error.localizedDescription)}
+        reloadPrints()
+    }
 
-    var body: some View {
+    var body:some View {
         NavigationStack {
             VStack(spacing:12) {
                 Picker("暗房",selection:$showPrints) {
@@ -516,62 +546,8 @@ struct FilmDarkroomView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal,12)
-                .disabled(running)
-                if showPrints {
-                    ScrollView {
-                        if prints.isEmpty {
-                            Text("暂无成片").font(.caption).foregroundColor(.secondary)
-                                .padding(.top,40)
-                        }
-                        LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
-                            ForEach(prints) { print in
-                                Button {viewingPrint=print} label: {
-                                    FilmPrintImage(url:print.url,maxPixelSize:320)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("查看冲印成片")
-                            }
-                        }
-                        .padding(12)
-                    }
-                } else {
-                ScrollView {
-                    LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
-                        ForEach(entries) { entry in
-                            Button {
-                                if selected.contains(entry.id) {selected.remove(entry.id)}
-                                else {selected.insert(entry.id)}
-                            } label: {
-                                Build134RAWThumbnail(item:entry,negative:true)
-                                    .overlay(alignment:.topTrailing) {
-                                        if selected.contains(entry.id) {
-                                            Image(systemName:"checkmark.circle.fill")
-                                                .foregroundColor(.white)
-                                                .padding(6)
-                                                .background(Color.black.opacity(0.65),in:Circle())
-                                                .padding(5)
-                                        }
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(running)
-                            .accessibilityLabel(selected.contains(entry.id) ? "已选底片" : "选择底片")
-                        }
-                    }
-                    .padding(12)
-                }
-                if entries.isEmpty {Text("暂无可冲印的 DNG / RAF 底片").font(.caption)}
-                Picker("胶片",selection:$filmID) {
-                    ForEach(films) { stock in Text(stock.name).tag(stock.id) }
-                }
-                .disabled(running)
-                Button(running ? "冲印中…" : "冲印 \(selected.count) 张") {
-                    developSelected()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(running || model.busy || selected.isEmpty ||
-                          !films.contains(where:{$0.id == filmID}))
-                }
+                .disabled(running || model.busy)
+                if showPrints {printGrid} else {negativeGrid}
                 if !progress.isEmpty {Text(progress).font(.caption)}
                 if !failures.isEmpty {
                     ScrollView {
@@ -585,50 +561,175 @@ struct FilmDarkroomView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
-                    Button("完成") {dismiss()}.disabled(running)
+                    Button("完成") {dismiss()}.disabled(running || model.busy)
                 }
             }
-            .interactiveDismissDisabled(running)
+            .interactiveDismissDisabled(running || model.busy)
             .sheet(item:$viewingPrint) { print in
-                FilmPrintDetail(entry:print)
+                FilmPrintDetail(entry:print,model:model)
+            }
+            .overlay {
+                if let revealing {FilmDevelopReveal(entry:revealing).id(revealing.id)}
+            }
+            .alert(item:$deletion) { target in
+                switch target {
+                case .raw(let items):
+                    return Alert(title:Text("删除 \(items.count) 张原始底片？"),
+                        message:Text("永久删除 App 内 RAW；关联快速成片仍可查看，但无法再完整冲印。"),
+                        primaryButton:.destructive(Text("删除")) {remove(target)},
+                        secondaryButton:.cancel())
+                case .print:
+                    return Alert(title:Text("删除成片？"),
+                        message:Text("仅删除 App 内成片及其配方，原始底片和系统相册不受影响。"),
+                        primaryButton:.destructive(Text("删除")) {remove(target)},
+                        secondaryButton:.cancel())
+                }
             }
             .onAppear {
-                reloadPrints()
-                do {
-                    entries=try Build134LocalRAWStorage.list().filter {
-                        ["dng","raf"].contains($0.url.pathExtension.lowercased())
-                    }
-                } catch { failures=[error.localizedDescription] }
-                if !films.contains(where:{$0.id == filmID}),let first=films.first {
-                    filmID=first.id
-                }
+                reload()
+                if !films.contains(where:{$0.id==filmID}),let first=films.first {filmID=first.id}
             }
         }
     }
 
+    private var printGrid:some View {
+        ScrollView {
+            if prints.isEmpty {
+                Text("暂无成片").font(.caption).foregroundColor(.secondary).padding(.top,40)
+            }
+            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                ForEach(prints) { print in
+                    VStack(spacing:4) {
+                        Button {viewingPrint=print} label: {
+                            FilmPrintImage(url:print.url,maxPixelSize:320)
+                        }
+                        .buttonStyle(.plain)
+                        Button(role:.destructive) {deletion = .print(print)} label: {
+                            Image(systemName:"trash").font(.caption).padding(8)
+                        }
+                        .disabled(running || model.busy)
+                        .accessibilityLabel("删除成片")
+                    }
+                }
+            }.padding(12)
+        }
+    }
+
+    private var negativeGrid:some View {
+        VStack(spacing:8) {
+            HStack {
+                Picker("胶卷",selection:$rollFilter) {
+                    Text("全部底片").tag("all")
+                    ForEach(ledger.rolls) { roll in Text(roll.title).tag(roll.id.uuidString) }
+                    Text("未分卷").tag("unassigned")
+                }
+                .onChange(of:rollFilter) {_ in selected.removeAll()}
+                Menu {
+                    Button("新建胶卷") {
+                        do {try ledger.rewind();rollFilter=ledger.current.id.uuidString}
+                        catch {failures.append(error.localizedDescription)}
+                    }
+                    Button("删除当前胶卷底片",role:.destructive) {
+                        deletion = .raw(visibleEntries)
+                    }
+                    .disabled(rollFilter=="all" || rollFilter=="unassigned" || visibleEntries.isEmpty)
+                } label: {Image(systemName:"ellipsis.circle").padding(8)}
+            }
+            .padding(.horizontal,12)
+            .disabled(running || model.busy)
+            ScrollView {
+                if visibleEntries.isEmpty {Text("暂无底片").font(.caption).padding(.top,24)}
+                LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                    ForEach(visibleEntries) { entry in
+                        Button {
+                            if selected.contains(entry.id) {selected.remove(entry.id)}
+                            else {selected.insert(entry.id)}
+                        } label: {
+                            Build134RAWThumbnail(item:entry,negative:true)
+                                .overlay(alignment:.topTrailing) {
+                                    if selected.contains(entry.id) {
+                                        Image(systemName:"checkmark.circle.fill")
+                                            .foregroundColor(.white)
+                                            .padding(6)
+                                            .background(Color.black.opacity(0.65),in:Circle())
+                                            .padding(5)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(running || model.busy)
+                        .accessibilityLabel(selected.contains(entry.id) ? "已选底片" : "选择底片")
+                    }
+                }.padding(12)
+            }
+            Picker("胶片型号",selection:$filmID) {
+                ForEach(films) { stock in Text(stock.name).tag(stock.id) }
+            }
+            .disabled(running || model.busy)
+            HStack {
+                Button(role:.destructive) {
+                    deletion = .raw(visibleEntries.filter{selected.contains($0.id)})
+                } label: {Label("删除",systemImage:"trash")}
+                .disabled(running || model.busy || selected.isEmpty)
+                Spacer()
+                Button(running ? "冲印中…" : "冲印 \(selected.count) 张") {developSelected()}
+                    .buttonStyle(.borderedProminent)
+                    .disabled(running || model.busy || selected.isEmpty ||
+                              !films.contains(where:{$0.id==filmID}))
+            }.padding(.horizontal,16)
+        }
+    }
+
+    private func remove(_ target:Deletion) {
+        guard !running,!model.busy else {return}
+        failures=[]
+        switch target {
+        case .raw(let items):
+            for item in items {
+                do {
+                    try Build134LocalRAWStorage.delete(item.url)
+                    model.didDeleteSavedRAW(item.url)
+                    try ledger.forget(item.url)
+                } catch {failures.append(error.localizedDescription)}
+            }
+        case .print(let entry):
+            do {try FilmPrintStore.delete(entry)}
+            catch {failures.append(error.localizedDescription)}
+        }
+        reload()
+    }
+
     private func developSelected() {
         guard !running,!model.busy,
-              let stock=films.first(where:{$0.id == filmID}) else {return}
-        let jobs=entries.filter {selected.contains($0.id)}
+              let stock=films.first(where:{$0.id==filmID}) else {return}
+        let jobs=visibleEntries.filter {selected.contains($0.id)}
         guard !jobs.isEmpty else {return}
+        let paperID=stock.targetPrint.flatMap {
+            SpectralPhysics.supportedPaperIDs.contains($0) ? $0 : nil
+        } ?? "kodak_portra_endura"
         running=true
         model.busy=true
         failures=[]
         Task { @MainActor in
-            defer {running=false;model.busy=false}
+            defer {running=false;model.busy=false;revealing=nil}
             var completed=0
             for (index,entry) in jobs.enumerated() {
-                progress="冲印 \(index+1) / \(jobs.count)"
+                progress="快速精细冲印 \(index+1) / \(jobs.count)"
                 do {
                     let url=entry.url
-                    _ = try await Task.detached(priority:.userInitiated) {
-                        let file=try FilmDarkroomEngine.develop(url,filmID:stock.id,targetPaper:stock.targetPrint)
+                    let recipe=FilmPrintStore.Recipe(rawName:url.lastPathComponent,
+                        filmID:stock.id,paperID:paperID,presetVersion:1)
+                    let print=try await Task.detached(priority:.userInitiated) {
+                        let file=try FilmDarkroomEngine.develop(url,filmID:stock.id,targetPaper:paperID,quick:true)
                         defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
-                        return try FilmPrintStore.archive(file)
+                        return try FilmPrintStore.archive(file,recipe:recipe)
                     }.value
                     completed+=1
                     selected.remove(entry.id)
                     reloadPrints()
+                    revealing=print
+                    try? await Task.sleep(nanoseconds:2_550_000_000)
+                    revealing=nil
                 } catch {
                     failures.append("第 \(index+1) 张："+error.localizedDescription)
                 }

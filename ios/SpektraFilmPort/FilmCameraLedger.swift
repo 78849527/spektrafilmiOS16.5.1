@@ -61,6 +61,16 @@ struct FilmCameraLedger: Codable {
         try persist()
     }
 
+    /// Update only metadata after the actual managed RAW deletion succeeds.
+    mutating func forget(_ raw:URL) throws {
+        for i in rolls.indices {
+            rolls[i].frames.removeAll { $0 == raw.lastPathComponent }
+        }
+        rolls.removeAll { $0.closed != nil && $0.frames.isEmpty }
+        if rolls.isEmpty {rolls=[Self.fresh(0)]}
+        try persist()
+    }
+
     func roll(for raw: URL) -> FilmCameraRoll? {
         rolls.first { $0.frames.contains(raw.lastPathComponent) }
     }

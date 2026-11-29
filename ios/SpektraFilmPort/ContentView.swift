@@ -3700,12 +3700,21 @@ struct ContentView: View {
         NavigationStack {
             Group {
                 if filmMode {
-                    FilmCameraHome(
-                        busy:model.busy,
-                        onCapture:{if !model.busy {cameraPresented=true}},
-                        onDarkroom:{if !model.busy {rawManagerPresented=true}},
-                        onSettings:{if !model.busy {settingsPresented=true}}
-                    )
+                    if rawManagerPresented || settingsPresented || model.busy {
+                        Color.black.ignoresSafeArea()
+                    } else {
+                        NativeCameraScreen(
+                            onCancel:{rawManagerPresented=true},
+                            onCapture:{photo,_ in
+                                do {
+                                    try model.archiveCapturedRAWForLater(photo,filmMode:true)
+                                    return nil
+                                } catch {return error.localizedDescription}
+                            },
+                            filmMode:true,
+                            onFilmSettings:{settingsPresented=true}
+                        )
+                    }
                 } else {
             FloatingEditorWorkspace(
                 model: model,
@@ -4069,7 +4078,7 @@ struct ContentView: View {
                         } header: {
                             Text("相机")
                         } footer: {
-                            Text("开启后主界面仅显示拍摄、暗房与设置。冲印成片留在 App 内，手动保存至系统相册。")
+                            Text("开启后直接进入胶卷相机。暗房快速精细冲印；手动保存相册才使用原尺寸完整冲印。")
                         }
                     }
                     .navigationTitle("设置")

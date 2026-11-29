@@ -498,15 +498,23 @@ struct NativeCameraScreen:View {
     @StateObject private var camera=NativeCameraController()
     @State private var savedRAWCount=0
     let filmMode:Bool
+    var onFilmSettings:(()->Void)? = nil
     private var minimalFilmCamera:some View {
         VStack(spacing:0) {
             HStack {
                 Button(action:onCancel) {
-                    Image(systemName:"xmark").frame(width:44,height:44)
+                    Image(systemName:"film").frame(width:44,height:44)
                 }
                 .disabled(camera.capturing)
-                .accessibilityLabel("退出拍摄")
+                .accessibilityLabel("暗房")
                 Spacer()
+                if let onFilmSettings {
+                    Button(action:onFilmSettings) {
+                        Image(systemName:"gearshape").frame(width:44,height:44)
+                    }
+                    .disabled(camera.capturing)
+                    .accessibilityLabel("设置")
+                }
             }
             Spacer()
             NativeCameraPreview(session:camera.session)
