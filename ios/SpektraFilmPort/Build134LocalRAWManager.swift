@@ -510,6 +510,7 @@ struct FilmDarkroomView: View {
     @State private var viewingPrint:PrintPresentation?
     @State private var revealing:FilmPrintStore.Entry?
     @State private var developedBatch:[FilmPrintStore.Entry]=[]
+    @State private var finishedRevealID:String?
     @State private var deletion:Deletion?
     private enum Deletion:Identifiable {
         case raw([Build134LocalRAWStorage.Entry])
@@ -613,7 +614,7 @@ struct FilmDarkroomView: View {
             .overlay {
                 if let first=developedBatch.first {
                     FilmPrintDetail(entry:first,model:model,batchEntries:developedBatch,
-                        developing:running,revealingID:revealing?.id,onReturn:{
+                        developing:running,revealingID:revealing?.id,onRevealFinished:{id in finishedRevealID=id},onReturn:{
                             developedBatch=[]
                             revealing=nil
                             reloadPrints()
@@ -889,9 +890,14 @@ struct FilmDarkroomView: View {
                     completed+=1
                     results.append(print)
                     reloadPrints()
+                    finishedRevealID=nil
                     revealing=print
                     developedBatch=results
-                    try? await Task.sleep(nanoseconds:2_550_000_000)
+                    // Wait for the actual image animation, not the decode start.
+                    for _ in 0..<300 {
+                        if finishedRevealID==print.id {break}
+                        try? await Task.sleep(nanoseconds:100_000_000)
+                    }
                     revealing=nil
                 } catch {
                     failures.append("第 \(index+1) 张："+error.localizedDescription)
