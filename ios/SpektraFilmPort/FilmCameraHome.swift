@@ -133,15 +133,20 @@ struct FilmDevelopReveal:View {
     @State private var revealed=false
     var body:some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            LinearGradient(colors:[Color(red:0.22,green:0.035,blue:0.035),Color.black],startPoint:.top,endPoint:.bottom).ignoresSafeArea()
             VStack(spacing:18) {
+                Image(systemName:"film").font(.system(size:23)).foregroundColor(Color(red:0.86,green:0.73,blue:0.48))
+                Text("DEVELOPING").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(.white.opacity(0.65))
                 if let image=UIImage(contentsOfFile:entry.url.path) {
                     Image(uiImage:image).resizable().scaledToFit()
                         .blur(radius:revealed ? 0 : 22)
                         .opacity(revealed ? 1 : 0.08)
+                        .contrast(revealed ? 1 : 0.65)
+                        .padding(8)
+                        .background(Color.white.opacity(0.12))
                         .padding(24)
                 }
-                Text("显影中").font(.caption).foregroundColor(.white.opacity(0.65))
+                Text("显影中 · 影像逐渐浮现").font(.caption).foregroundColor(.white.opacity(0.65))
             }
         }
         .onAppear {
@@ -157,14 +162,25 @@ struct FilmPrintDetail: View {
     @Environment(\.dismiss) private var dismiss
     @State private var saving=false
     @State private var message:String?
+    private let gold=Color(red:0.86,green:0.73,blue:0.48)
 
     var body:some View {
         NavigationStack {
             VStack(spacing:16) {
+                HStack {
+                    Text("PRINT ARCHIVE").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
+                    Spacer()
+                    Text(entry.recipe == nil ? "原尺寸成片" : "快速冲印预览").font(.caption2).foregroundColor(.secondary)
+                }.padding(.top,12)
                 Spacer(minLength:0)
                 FilmPrintImage(url:entry.url,maxPixelSize:1600)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .padding(6)
+                    .background(Color.white.opacity(0.06))
                 Spacer(minLength:0)
+                if entry.recipe != nil {
+                    Text("保存时从原始 RAW 重新执行全像素精细冲印").font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
+                }
                 if saving {
                     ProgressView("正在原尺寸完整冲印…")
                 }
@@ -190,10 +206,16 @@ struct FilmPrintDetail: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(gold)
+                .foregroundColor(.black)
                 .disabled(saving || model.busy)
                 .padding(.bottom,16)
             }
-            .padding(.horizontal,12)
+            .padding(.horizontal,16)
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .background(Color.black.ignoresSafeArea())
+            .tint(gold)
+            .preferredColorScheme(.dark)
             .navigationTitle("成片")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
