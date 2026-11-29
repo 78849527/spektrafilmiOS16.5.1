@@ -1526,7 +1526,7 @@ final class PhotoEditorModel: ObservableObject {
     /// Source-real optical settings are read once on the main actor,
     /// then passed by immutable value into the detached whole-image render.
     /// Original-only mode does not silently use unsupported colour/scatter.
-    private func sourcePhysicalParameters()
+    private func sourcePhysicalParameters(filmOverride:String?=nil,paperOverride:String?=nil)
         throws -> OriginalSourcePhysicalImage.Parameters {
         guard sourcePixelIOEnabled, sourcePhysicalDirectEnabled,
               hanatosOriginalPrecisionEnabled,
@@ -1539,9 +1539,9 @@ final class PhotoEditorModel: ObservableObject {
                 "关闭尚未验证的 CAM16/黑白参考/曝光参考，禁止自动降级"
             )
         }
-        let filmID=UserDefaults.standard.string(forKey:"compactFilmStock")
+        let filmID=filmOverride ?? UserDefaults.standard.string(forKey:"compactFilmStock")
             ?? "kodak_portra_400"
-        let paperID=UserDefaults.standard.string(forKey:"compactPaperStock")
+        let paperID=paperOverride ?? UserDefaults.standard.string(forKey:"compactPaperStock")
             ?? "kodak_portra_endura"
         let print=OriginalPrintOptics.Settings(
             enabled:originalPrintOpticsEnabled,
@@ -1821,6 +1821,65 @@ final class PhotoEditorModel: ObservableObject {
             + "可继续拍摄，稍后从缩略图选择冲印。"
     }
 
+    private var pendingFilmPrintRecipe:FilmPrintStore.Recipe?
+
+    func beginFilmPrintEdit(_ entry:FilmPrintStore.Entry) throws {
+        guard !busy,let recipe=entry.recipe,recipe.presetVersion==1,
+              let raw=try Build134LocalRAWStorage.list().first(where:{$0.url.lastPathComponent==recipe.rawName}),
+              SpectralPhysics.supportedFilmIDs.contains(recipe.filmID),
+              SpectralPhysics.supportedPaperIDs.contains(recipe.paperID) else {
+            throw ImageProcessingError.invalid("成片没有可编辑的原始 RAW 配方，原成片保留")
+        }
+        if let adjustments=recipe.adjustments {
+            try adjustments.validateStructure()
+            guard adjustments.filmID==recipe.filmID,adjustments.paperID==recipe.paperID else {
+                throw ImageProcessingError.invalid("成片编辑配方材料不一致")
+            }
+        }
+        _ = try recipe.crop()
+        pendingFilmPrintRecipe=recipe
+        UserDefaults.standard.set(recipe.filmID,forKey:"compactFilmStock")
+        UserDefaults.standard.set(recipe.paperID,forKey:"compactPaperStock")
+        openSavedRAWFromLibrary(raw.url)
+    }
+
+    static func filmPrintParameters(_ adjustments:Build126Recipe) throws -> OriginalSourcePhysicalImage.Parameters {
+        try adjustments.validateStructure()
+        guard adjustments.embeddedLUT==nil else {
+            throw ImageProcessingError.invalid("成片完整冲印不支持外部 LUT")
+        }
+        let replay=PhotoEditorModel()
+        replay.setRecipeValues(adjustments)
+        replay.rawOriginalSourceActive=true
+        return try replay.sourcePhysicalParameters(filmOverride:adjustments.filmID,paperOverride:adjustments.paperID)
+    }
+
+    func saveFilmPrintEdit(_ entry:FilmPrintStore.Entry) async throws -> FilmPrintStore.Entry {
+        guard !busy,!simulationAwaitingCurrentSettings,rawOriginalSourceActive,
+              sourcePhysicalDirectEnabled,processedPreview != nil,
+              let raw=capturedRAWURL,raw.lastPathComponent==entry.recipe?.rawName,
+              Build134LocalRAWStorage.isManaged(raw) else {
+            throw ImageProcessingError.invalid("请等待当前 RAW 精细预览完成；禁止保存其他底片或兼容模式")
+        }
+        let settings=try sourcePhysicalParameters()
+        let adjustment=recipeSnapshot(name:"成片编辑",includeCover:false)
+        try adjustment.validateStructure()
+        // Refuse any config that cannot replay through exactly the same RAW path.
+        _ = try Self.filmPrintParameters(adjustment)
+        let crop=rawCropSelection
+        let coordinates=crop.map {[$0.sourceWidth,$0.sourceHeight,$0.x,$0.y,$0.width,$0.height]}
+        let recipe=FilmPrintStore.Recipe(rawName:raw.lastPathComponent,filmID:settings.filmID,
+            paperID:settings.paperID,presetVersion:1,adjustments:adjustment,cropCoordinates:coordinates)
+        busy=true
+        defer {busy=false}
+        return try await Task.detached(priority:.userInitiated) {
+            let file=try FilmDarkroomEngine.develop(raw,filmID:settings.filmID,targetPaper:settings.paperID,
+                quick:true,adjusted:settings,crop:crop)
+            defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
+            return try FilmPrintStore.archive(file,recipe:recipe)
+        }.value
+    }
+
     /// Reopen an app-owned source RAW from the catalog. The exact-source
     /// RAW contract and its memory gate are unchanged.
     func openSavedRAWFromLibrary(_ url:URL) {
@@ -2006,6 +2065,17 @@ final class PhotoEditorModel: ObservableObject {
             throw ImageProcessingError.invalid(
                 "当前胶片或相纸材料不可用；RAW 原片保留，未启动错误的默认冲印"
             )
+        }
+        if let recipe=pendingFilmPrintRecipe {
+            pendingFilmPrintRecipe=nil
+            if let adjustment=recipe.adjustments {
+                setRecipeValues(adjustment)
+            } else {
+                sourcePhysicalGrainEnabled=true
+                sourceFilmHalationEnabled=true
+                originalPrintOpticsEnabled = !SpectralPhysics.isPositiveFilm(filmID)
+            }
+            rawCropSelection=try recipe.crop()
         }
         strength=1.0
         grainEnabled=false
@@ -3644,6 +3714,14 @@ final class PhotoEditorModel: ObservableObject {
 }
 
 struct ContentView: View {
+    private let filmEditEntry:FilmPrintStore.Entry?
+    private let onFilmEditSaved:((FilmPrintStore.Entry)->Void)?
+    @Environment(\.dismiss) private var dismissFilmEditor
+    @State private var didStartFilmEdit=false
+    init(filmEditEntry:FilmPrintStore.Entry?=nil,onFilmEditSaved:((FilmPrintStore.Entry)->Void)?=nil) {
+        self.filmEditEntry=filmEditEntry
+        self.onFilmEditSaved=onFilmEditSaved
+    }
     @StateObject private var model = PhotoEditorModel()
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var cameraPresented = false
@@ -3699,7 +3777,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if filmMode {
+                if filmMode && filmEditEntry==nil {
                     if rawManagerPresented || settingsPresented || model.busy {
                         Color.black.ignoresSafeArea()
                     } else {
@@ -4023,13 +4101,34 @@ struct ContentView: View {
                             message=error.localizedDescription
                         }
                     }
-                }
+                },
+                filmPrintEditing:filmEditEntry != nil
             )
+                }
+            }
+            .safeAreaInset(edge:.top,spacing:0) {
+                if let entry=filmEditEntry {
+                    HStack {
+                        Button("返回") {dismissFilmEditor()}
+                            .disabled(model.busy || model.simulationAwaitingCurrentSettings)
+                        Spacer()
+                        Text("成片编辑").font(.headline)
+                        Spacer()
+                        Button("保存调整") {
+                            Task { @MainActor in
+                                do {
+                                    let updated=try await model.saveFilmPrintEdit(entry)
+                                    onFilmEditSaved?(updated)
+                                    dismissFilmEditor()
+                                } catch {message=error.localizedDescription}
+                            }
+                        }.disabled(model.busy || model.simulationAwaitingCurrentSettings || !model.rawOriginalSourceActive || model.processedPreview==nil)
+                    }.padding(12).background(Color.black).foregroundColor(.white)
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
             .onChange(of: selectedPhoto) { item in
-                model.selectFromPhotos(item)
+                if filmEditEntry==nil {model.selectFromPhotos(item)}
             }
             .onChange(of: model.rawNeedsChoice) { showing in
                 // Dismissing a pending RAW without choosing a decoder must
@@ -4039,12 +4138,14 @@ struct ContentView: View {
                 }
             }
             .onChange(of: selectedFilmID) { id in
+                guard !filmMode || filmEditEntry != nil else {return}
                 if !model.consumeRecipeFilmSelection(id) &&
                     !model.isRecipeApplying {
                     model.queueSpectralPreview()
                 }
             }
             .onChange(of: selectedPaperID) { id in
+                guard !filmMode || filmEditEntry != nil else {return}
                 if !model.consumeRecipePaperSelection(id) &&
                     !model.isRecipeApplying {
                     model.queueSpectralPreview()
@@ -4228,6 +4329,11 @@ struct ContentView: View {
                 // Remove only our old, UUID-named outputs left by a crashed
                 // prior session; never remove current/new files or RAW.
                 _ = Build98ExportTemporaryFiles.removeStale()
+                if let entry=filmEditEntry,!didStartFilmEdit {
+                    didStartFilmEdit=true
+                    do {try model.beginFilmPrintEdit(entry)}
+                    catch {message=error.localizedDescription}
+                }
             }
             .alert("提示", isPresented: Binding(
                 get: { message != nil },
