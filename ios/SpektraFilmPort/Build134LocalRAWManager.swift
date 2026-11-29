@@ -498,6 +498,8 @@ struct FilmDarkroomView: View {
     @State private var failures:[String] = []
     @State private var prints:[FilmPrintStore.Entry] = []
     @State private var showPrints=false
+    @State private var managingPrints=false
+    @State private var selectedPrints:Set<String> = []
     private struct PrintPresentation:Identifiable {
         let entry:FilmPrintStore.Entry
         let batch:[FilmPrintStore.Entry]
@@ -508,11 +510,11 @@ struct FilmDarkroomView: View {
     @State private var deletion:Deletion?
     private enum Deletion:Identifiable {
         case raw([Build134LocalRAWStorage.Entry])
-        case print(FilmPrintStore.Entry)
+        case print([FilmPrintStore.Entry])
         var id:String {
             switch self {
             case .raw(let items):return "raw-"+items.map(\.id).joined(separator:",")
-            case .print(let entry):return "print-"+entry.id
+            case .print(let items):return "print-"+items.map(\.id).joined(separator:",")
             }
         }
     }
@@ -529,7 +531,11 @@ struct FilmDarkroomView: View {
         return entries.filter {ledger.roll(for:$0.url)?.id.uuidString==rollFilter}
     }
     private func reloadPrints() {
-        do {prints=try FilmPrintStore.list()}
+        do {
+            prints=try FilmPrintStore.list()
+            selectedPrints.formIntersection(Set(prints.map(\.id)))
+            if prints.isEmpty {managingPrints=false}
+        }
         catch {failures.append(error.localizedDescription)}
     }
     private func reload() {
@@ -565,6 +571,11 @@ struct FilmDarkroomView: View {
                 .padding(.horizontal,12)
                 .disabled(running || model.busy)
                 if showPrints {printGrid} else {negativeGrid}
+                // Selection never leaks into the negatives tab.
+                Color.clear.frame(height:0).onChange(of:showPrints) { _ in
+                    managingPrints=false
+                    selectedPrints.removeAll()
+                }
                 if !progress.isEmpty {
                     HStack(spacing:8) {
                         if running {ProgressView().tint(gold)}
@@ -606,8 +617,8 @@ struct FilmDarkroomView: View {
                         message:Text("永久删除 App 内 RAW；关联快速成片仍可查看，但无法再完整冲印。"),
                         primaryButton:.destructive(Text("删除")) {remove(target)},
                         secondaryButton:.cancel())
-                case .print:
-                    return Alert(title:Text("删除成片？"),
+                case .print(let items):
+                    return Alert(title:Text("删除 \(items.count) 张成片？"),
                         message:Text("仅删除 App 内成片及其配方，原始底片和系统相册不受影响。"),
                         primaryButton:.destructive(Text("删除")) {remove(target)},
                         secondaryButton:.cancel())
@@ -622,29 +633,87 @@ struct FilmDarkroomView: View {
     }
 
     private var printGrid:some View {
-        ScrollView {
-            if prints.isEmpty {
-                Text("暂无成片").font(.caption).foregroundColor(.secondary).padding(.top,40)
-            }
-            LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
-                ForEach(prints) { print in
-                    VStack(spacing:4) {
-                        Button {viewingPrint=PrintPresentation(entry:print,batch:[])} label: {
-                            FilmPrintImage(url:print.url,maxPixelSize:320)
-                                .frame(maxWidth:.infinity)
-                                .clipShape(RoundedRectangle(cornerRadius:4))
-                                .padding(5)
-                                .background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:8))
-                        }
-                        .buttonStyle(.plain)
-                        Button(role:.destructive) {deletion = .print(print)} label: {
-                            Image(systemName:"trash").font(.caption).padding(8)
-                        }
-                        .disabled(running || model.busy)
-                        .accessibilityLabel("删除成片")
+        VStack(spacing:8) {
+            HStack {
+                if managingPrints {
+                    Button(selectedPrints.count == prints.count && !prints.isEmpty ? "取消全选" : "全选") {
+                        if selectedPrints.count == prints.count {selectedPrints.removeAll()}
+                        else {selectedPrints=Set(prints.map(\.id))}
+                    }.disabled(prints.isEmpty)
+                    Spacer()
+                    Text("已选 \(selectedPrints.count) 张").font(.caption).foregroundColor(gold)
+                    Spacer()
+                    Button("取消") {
+                        managingPrints=false
+                        selectedPrints.removeAll()
                     }
+                } else {
+                    Spacer()
+                    Button("批量管理") {
+                        selectedPrints.removeAll()
+                        managingPrints=true
+                    }.disabled(prints.isEmpty)
                 }
-            }.padding(12)
+            }.font(.subheadline).padding(.horizontal,16)
+                .disabled(running || model.busy)
+            ScrollView {
+                if prints.isEmpty {
+                    Text("暂无成片").font(.caption).foregroundColor(.secondary).padding(.top,40)
+                }
+                LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
+                    ForEach(prints) { print in
+                        VStack(spacing:4) {
+                            Button {
+                                if managingPrints {
+                                    if selectedPrints.contains(print.id) {selectedPrints.remove(print.id)}
+                                    else {selectedPrints.insert(print.id)}
+                                } else {
+                                    viewingPrint=PrintPresentation(entry:print,batch:[])
+                                }
+                            } label: {
+                                FilmPrintImage(url:print.url,maxPixelSize:320)
+                                    .frame(maxWidth:.infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius:4))
+                                    .padding(5)
+                                    .background(Color.white.opacity(0.08),in:RoundedRectangle(cornerRadius:8))
+                                    .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(selectedPrints.contains(print.id) ? gold : Color.clear,lineWidth:2))
+                                    .overlay(alignment:.topTrailing) {
+                                        if managingPrints {
+                                            Image(systemName:selectedPrints.contains(print.id) ? "checkmark.circle.fill" : "circle")
+                                                .foregroundColor(gold)
+                                                .padding(6)
+                                                .background(Color.black.opacity(0.65),in:Circle())
+                                                .padding(5)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(running || model.busy)
+                            .accessibilityLabel(managingPrints ? (selectedPrints.contains(print.id) ? "已选成片" : "选择成片") : "查看成片")
+                            if !managingPrints {
+                                Button(role:.destructive) {deletion = .print([print])} label: {
+                                    Image(systemName:"trash").font(.caption).padding(8)
+                                }
+                                .disabled(running || model.busy)
+                                .accessibilityLabel("删除成片")
+                            }
+                        }
+                    }
+                }.padding(12)
+            }
+            if managingPrints {
+                Button(role:.destructive) {
+                    let targets=prints.filter {selectedPrints.contains($0.id)}
+                    if !targets.isEmpty {deletion = .print(targets)}
+                } label: {
+                    Label("删除 \(selectedPrints.count) 张成片",systemImage:"trash")
+                        .frame(maxWidth:.infinity).padding(.vertical,5)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(running || model.busy || selectedPrints.isEmpty)
+                .padding(.horizontal,16)
+            }
         }
     }
 
@@ -757,9 +826,20 @@ struct FilmDarkroomView: View {
                     try ledger.forget(item.url)
                 } catch {failures.append(error.localizedDescription)}
             }
-        case .print(let entry):
-            do {try FilmPrintStore.delete(entry)}
-            catch {failures.append(error.localizedDescription)}
+        case .print(let items):
+            var removed=0
+            for entry in items {
+                do {
+                    try FilmPrintStore.delete(entry)
+                    selectedPrints.remove(entry.id)
+                    removed+=1
+                } catch {failures.append("成片 "+entry.id+"："+error.localizedDescription)}
+            }
+            progress="已删除 \(removed) / \(items.count) 张成片"
+            if failures.isEmpty {
+                managingPrints=false
+                selectedPrints.removeAll()
+            }
         }
         reload()
     }
