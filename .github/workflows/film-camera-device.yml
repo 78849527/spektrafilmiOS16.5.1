@@ -133,14 +133,14 @@ jobs:
             -scheme SpektraFilmPort -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath ios/build/DerivedData \
-            SF_SOURCE_COMMIT="$GITHUB_SHA" CURRENT_PROJECT_VERSION=162.3 CODE_SIGNING_ALLOWED=NO build
+            SF_SOURCE_COMMIT="$GITHUB_SHA" CURRENT_PROJECT_VERSION=162.4 CODE_SIGNING_ALLOWED=NO build
       - name: Verify Build103 actual iPhoneOS arm64 source and exact Git/IPA identity
         run: |
           APP=ios/build/DerivedData/Build/Products/Release-iphoneos/SpektraFilmPort.app
           test -s "$APP/SpektraFilmPort"
           test -s "$APP/default.metallib"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" | grep -Fx 1.8.128
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -Fx 162.3
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -Fx 162.4
           /usr/libexec/PlistBuddy -c 'Print :SFSourceCommit' "$APP/Info.plist" | grep -Fx "$GITHUB_SHA"
           # Native libraw symbols must actually be linked, no stub.
           xcrun nm -gU "$APP/SpektraFilmPort" | grep -q '_libraw_dcraw_process'
@@ -161,13 +161,13 @@ jobs:
           APP=ios/build/DerivedData/Build/Products/Release-iphoneos/SpektraFilmPort.app
           mkdir -p ios/build/film-package/Payload ios/build/film-release
           ditto "$APP" ios/build/film-package/Payload/SpektraFilmPort.app
-          (cd ios/build/film-package && zip -q -r -X ../film-release/SpektraFilm-FilmCamera-Build162.3-UNSIGNED.ipa Payload)
-          IPA=ios/build/film-release/SpektraFilm-FilmCamera-Build162.3-UNSIGNED.ipa
+          (cd ios/build/film-package && zip -q -r -X ../film-release/SpektraFilm-FilmCamera-Build162.4-UNSIGNED.ipa Payload)
+          IPA=ios/build/film-release/SpektraFilm-FilmCamera-Build162.4-UNSIGNED.ipa
           unzip -t "$IPA"
           shasum -a 256 "$IPA" > "$IPA.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: FilmCamera-Build162.3-iOS1651-unsigned
+          name: FilmCamera-Build162.4-iOS1651-unsigned
           path: ios/build/film-release/*
           if-no-files-found: error
       - name: Publish unsigned feature-only prerelease
@@ -175,5 +175,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="film-camera-build162.3-${GITHUB_SHA:0:12}"
-          gh release create "$TAG" ios/build/film-release/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Film Camera Build162.3 unsigned device candidate" --notes "Feature branch only. iPhoneOS arm64 compile; physical device and full RAW parity not certified. Requires user signing."
+          TAG="film-camera-build162.4-${GITHUB_SHA:0:12}"
+          gh release create "$TAG" ios/build/film-release/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Film Camera Build162.4 unsigned device candidate" --notes "Feature branch only. iPhoneOS arm64 compile; physical device and full RAW parity not certified. Requires user signing."
