@@ -159,6 +159,11 @@ struct FilmDevelopReveal:View {
 struct FilmPrintDetail: View {
     let entry:FilmPrintStore.Entry
     @ObservedObject var model:PhotoEditorModel
+    var batchEntries:[FilmPrintStore.Entry] = []
+    @State private var resultIndex=0
+    private var activeEntry:FilmPrintStore.Entry {
+        batchEntries.indices.contains(resultIndex) ? batchEntries[resultIndex] : entry
+    }
     @Environment(\.dismiss) private var dismiss
     @State private var saving=false
     @State private var message:String?
@@ -168,17 +173,28 @@ struct FilmPrintDetail: View {
         NavigationStack {
             VStack(spacing:16) {
                 HStack {
-                    Text("PRINT ARCHIVE").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
+                    Text(batchEntries.isEmpty ? "PRINT ARCHIVE" : "DEVELOPED").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
                     Spacer()
-                    Text(entry.recipe == nil ? "原尺寸成片" : "快速冲印预览").font(.caption2).foregroundColor(.secondary)
+                    Text(activeEntry.recipe == nil ? "原尺寸成片" : "快速冲印预览").font(.caption2).foregroundColor(.secondary)
                 }.padding(.top,12)
                 Spacer(minLength:0)
-                FilmPrintImage(url:entry.url,maxPixelSize:1600)
+                FilmPrintImage(url:activeEntry.url,maxPixelSize:1600)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .padding(6)
                     .background(Color.white.opacity(0.06))
                 Spacer(minLength:0)
-                if entry.recipe != nil {
+                if batchEntries.count > 1 {
+                    HStack {
+                        Button {resultIndex -= 1} label: {Image(systemName:"chevron.left").frame(width:44,height:44)}
+                            .disabled(saving || model.busy || resultIndex==0)
+                        Spacer()
+                        Text("\(resultIndex+1) / \(batchEntries.count)").font(.caption.monospacedDigit())
+                        Spacer()
+                        Button {resultIndex += 1} label: {Image(systemName:"chevron.right").frame(width:44,height:44)}
+                            .disabled(saving || model.busy || resultIndex+1>=batchEntries.count)
+                    }.foregroundColor(gold)
+                }
+                if activeEntry.recipe != nil {
                     Text("保存时从原始 RAW 重新执行全像素精细冲印").font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
                 }
                 if saving {
@@ -186,20 +202,21 @@ struct FilmPrintDetail: View {
                 }
                 Button(saving ? "完整冲印中…" : "保存到系统相册") {
                     guard !saving,!model.busy else {return}
+                    let exportEntry=activeEntry
                     saving=true
                     model.busy=true
                     Task { @MainActor in
                         defer {saving=false;model.busy=false}
                         do {
-                            if entry.recipe != nil {
+                            if exportEntry.recipe != nil {
                                 let file=try await Task.detached(priority:.userInitiated) {
-                                    try FilmPrintStore.fullExport(entry)
+                                    try FilmPrintStore.fullExport(exportEntry)
                                 }.value
                                 defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
                                 try await PhotoLibrarySaver.saveJPEG(at:file)
                             } else {
                                 // Older Build162.1 prints already used original-size optics.
-                                try await PhotoLibrarySaver.saveJPEG(at:entry.url)
+                                try await PhotoLibrarySaver.saveJPEG(at:exportEntry.url)
                             }
                             message="完整成片已保存到系统相册"
                         } catch {message=error.localizedDescription}
@@ -209,18 +226,22 @@ struct FilmPrintDetail: View {
                 .tint(gold)
                 .foregroundColor(.black)
                 .disabled(saving || model.busy)
-                .padding(.bottom,16)
-            }
+                if !batchEntries.isEmpty {
+                    Button("更换胶卷 / 底片，再次冲印") {dismiss()}
+                        .buttonStyle(.bordered)
+                        .disabled(saving || model.busy)
+                }
+            }.padding(.bottom,16)
             .padding(.horizontal,16)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color.black.ignoresSafeArea())
             .tint(gold)
             .preferredColorScheme(.dark)
-            .navigationTitle("成片")
+            .navigationTitle(batchEntries.isEmpty ? "成片" : "显影完成")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
-                    Button("完成") {dismiss()}.disabled(saving)
+                    Button(batchEntries.isEmpty ? "完成" : "返回冲印房") {dismiss()}.disabled(saving || model.busy)
                 }
             }
             .interactiveDismissDisabled(saving)
