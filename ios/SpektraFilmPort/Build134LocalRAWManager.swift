@@ -509,6 +509,7 @@ struct FilmDarkroomView: View {
     }
     @State private var viewingPrint:PrintPresentation?
     @State private var revealing:FilmPrintStore.Entry?
+    @State private var developedBatch:[FilmPrintStore.Entry]=[]
     @State private var deletion:Deletion?
     private enum Deletion:Identifiable {
         case raw([Build134LocalRAWStorage.Entry])
@@ -610,7 +611,17 @@ struct FilmDarkroomView: View {
                 FilmPrintDetail(entry:print.entry,model:model,batchEntries:print.batch,archiveBrowsing:print.archiveBrowsing,startsImmersive:print.immersive,onArchiveChanged:{reloadPrints()})
             }
             .overlay {
-                if let revealing {FilmDevelopReveal(entry:revealing).id(revealing.id)}
+                if let first=developedBatch.first {
+                    FilmPrintDetail(entry:first,model:model,batchEntries:developedBatch,
+                        developing:running,revealingID:revealing?.id,onReturn:{
+                            developedBatch=[]
+                            revealing=nil
+                            reloadPrints()
+                        },onArchiveChanged:{reloadPrints()})
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .background(Color.black)
+                    .zIndex(1)
+                }
             }
             .alert(item:$deletion) { target in
                 switch target {
@@ -856,6 +867,7 @@ struct FilmDarkroomView: View {
         let paperID=SpectralPhysics.supportedPaperIDs.contains(chosenPaper) ? chosenPaper : (stock.targetPrint.flatMap {
             SpectralPhysics.supportedPaperIDs.contains($0) ? $0 : nil
         } ?? "kodak_portra_endura")
+        developedBatch=[]
         running=true
         model.busy=true
         failures=[]
@@ -878,6 +890,7 @@ struct FilmDarkroomView: View {
                     results.append(print)
                     reloadPrints()
                     revealing=print
+                    developedBatch=results
                     try? await Task.sleep(nanoseconds:2_550_000_000)
                     revealing=nil
                 } catch {
@@ -885,13 +898,13 @@ struct FilmDarkroomView: View {
                 }
             }
             progress="已冲印 \(completed) / \(jobs.count) 张"
-            if let first=results.first {
+            if !results.isEmpty {
                 // Keep the original selection and film/paper settings for another print.
                 // Release the job lock before presenting the result and enabling export.
                 revealing=nil
                 running=false
                 model.busy=false
-                viewingPrint=PrintPresentation(entry:first,batch:results)
+                // Keep inline viewer mounted.
             }
         }
     }
