@@ -10,6 +10,16 @@ enum FilmPrintStore {
         let filmID:String
         let paperID:String
         let presetVersion:Int
+        var adjustments:Build126Recipe? = nil
+        var cropCoordinates:[Int]? = nil
+
+        func crop() throws -> Build141RAWPreCrop.Selection? {
+            guard let c=cropCoordinates else {return nil}
+            guard c.count==6 else {throw Build134LocalRAWStorage.Failure.invalid("成片裁切配方无效")}
+            let result=Build141RAWPreCrop.Selection(sourceWidth:c[0],sourceHeight:c[1],x:c[2],y:c[3],width:c[4],height:c[5])
+            try result.validate()
+            return result
+        }
     }
     struct Entry:Identifiable {
         let url:URL
@@ -80,14 +90,17 @@ enum FilmPrintStore {
         }
     }
 
-    static func fullExport(_ entry:Entry) throws -> URL {
+    static func fullExport(_ entry:Entry,adjusted:OriginalSourcePhysicalImage.Parameters?=nil) throws -> URL {
         guard let recipe=entry.recipe,recipe.presetVersion==1 else {
             throw Build134LocalRAWStorage.Failure.invalid("当前成片没有可用的完整冲印配方")
         }
         guard let original=try Build134LocalRAWStorage.list().first(where:{$0.url.lastPathComponent == recipe.rawName}) else {
             throw Build134LocalRAWStorage.Failure.invalid("原始底片已删除，无法完整冲印；预览仍然保留")
         }
-        return try FilmDarkroomEngine.develop(original.url,filmID:recipe.filmID,targetPaper:recipe.paperID,quick:false)
+        guard (recipe.adjustments == nil) == (adjusted == nil) else {
+            throw Build134LocalRAWStorage.Failure.invalid("缺少完整编辑配方，拒绝导出未调整的版本")
+        }
+        return try FilmDarkroomEngine.develop(original.url,filmID:recipe.filmID,targetPaper:recipe.paperID,quick:false,adjusted:adjusted,crop:try recipe.crop())
     }
 
     static func preview(_ url:URL,maxPixelSize:Int) -> UIImage? {
@@ -160,9 +173,17 @@ struct FilmPrintDetail: View {
     let entry:FilmPrintStore.Entry
     @ObservedObject var model:PhotoEditorModel
     var batchEntries:[FilmPrintStore.Entry] = []
+    var archiveBrowsing=false
+    var onArchiveChanged: (() -> Void)? = nil
+    @State private var immersive=false
+    @State private var editingEntry:FilmPrintStore.Entry?
+    @State private var editedEntries:[String:FilmPrintStore.Entry]=[:]
+    @State private var previousFilm:String?
+    @State private var previousPaper:String?
     @State private var resultIndex=0
     private var activeEntry:FilmPrintStore.Entry {
-        batchEntries.indices.contains(resultIndex) ? batchEntries[resultIndex] : entry
+        let original=batchEntries.indices.contains(resultIndex) ? batchEntries[resultIndex] : entry
+        return editedEntries[original.id] ?? original
     }
     @Environment(\.dismiss) private var dismiss
     @State private var saving=false
@@ -172,17 +193,28 @@ struct FilmPrintDetail: View {
     var body:some View {
         NavigationStack {
             VStack(spacing:16) {
-                HStack {
-                    Text(batchEntries.isEmpty ? "PRINT ARCHIVE" : "DEVELOPED").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
+                if !immersive { HStack {
+                    Text(archiveBrowsing || batchEntries.isEmpty ? "PRINT ARCHIVE" : "DEVELOPED").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(gold)
                     Spacer()
                     Text(activeEntry.recipe == nil ? "原尺寸成片" : "快速冲印预览").font(.caption2).foregroundColor(.secondary)
-                }.padding(.top,12)
+                }.padding(.top,12) }
                 Spacer(minLength:0)
-                FilmPrintImage(url:activeEntry.url,maxPixelSize:1600)
-                    .frame(maxWidth:.infinity,maxHeight:.infinity)
-                    .padding(6)
-                    .background(Color.white.opacity(0.06))
+                TabView(selection:$resultIndex) {
+                    ForEach(Array((batchEntries.isEmpty ? [entry] : batchEntries).enumerated()),id:\.offset) { pair in
+                        FilmPrintImage(url:(editedEntries[pair.element.id] ?? pair.element).url,maxPixelSize:1600)
+                            .frame(maxWidth:.infinity,maxHeight:.infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture {if !saving && !model.busy {immersive.toggle()}}
+                            .tag(pair.offset)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode:.never))
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .allowsHitTesting(!saving && !model.busy)
+                .padding(immersive ? 0 : 6)
+                .background(Color.black)
                 Spacer(minLength:0)
+                if !immersive {
                 if batchEntries.count > 1 {
                     HStack {
                         Button {resultIndex -= 1} label: {Image(systemName:"chevron.left").frame(width:44,height:44)}
@@ -209,8 +241,9 @@ struct FilmPrintDetail: View {
                         defer {saving=false;model.busy=false}
                         do {
                             if exportEntry.recipe != nil {
+                                let adjusted=try exportEntry.recipe?.adjustments.map {try PhotoEditorModel.filmPrintParameters($0)}
                                 let file=try await Task.detached(priority:.userInitiated) {
-                                    try FilmPrintStore.fullExport(exportEntry)
+                                    try FilmPrintStore.fullExport(exportEntry,adjusted:adjusted)
                                 }.value
                                 defer {_ = Build98ExportTemporaryFiles.removeAfterUse(file)}
                                 try await PhotoLibrarySaver.saveJPEG(at:file)
@@ -226,25 +259,52 @@ struct FilmPrintDetail: View {
                 .tint(gold)
                 .foregroundColor(.black)
                 .disabled(saving || model.busy)
-                if !batchEntries.isEmpty {
+                HStack {
+                    Button {
+                        previousFilm=UserDefaults.standard.string(forKey:"compactFilmStock")
+                        previousPaper=UserDefaults.standard.string(forKey:"compactPaperStock")
+                        editingEntry=activeEntry
+                    } label: {Label("编辑",systemImage:"slider.horizontal.3")}
+                    .disabled(saving || model.busy || activeEntry.recipe == nil)
+                    Spacer()
+                    Button {immersive=true} label: {Label("沉浸浏览",systemImage:"arrow.up.left.and.arrow.down.right")}
+                    .disabled(saving || model.busy)
+                }.buttonStyle(.bordered)
+                if !archiveBrowsing && !batchEntries.isEmpty {
                     Button("更换胶卷 / 底片，再次冲印") {dismiss()}
                         .buttonStyle(.bordered)
                         .disabled(saving || model.busy)
                 }
-            }.padding(.bottom,16)
+                }
+            }.padding(.bottom,immersive ? 0 : 16)
             .padding(.horizontal,16)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color.black.ignoresSafeArea())
             .tint(gold)
             .preferredColorScheme(.dark)
-            .navigationTitle(batchEntries.isEmpty ? "成片" : "显影完成")
+            .navigationTitle(archiveBrowsing || batchEntries.isEmpty ? "成片" : "显影完成")
+            .toolbar(immersive ? .hidden : .visible,for:.navigationBar)
+            .statusBarHidden(immersive)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
-                    Button(batchEntries.isEmpty ? "完成" : "返回冲印房") {dismiss()}.disabled(saving || model.busy)
+                    Button(archiveBrowsing || batchEntries.isEmpty ? "完成" : "返回冲印房") {dismiss()}.disabled(saving || model.busy)
                 }
             }
             .interactiveDismissDisabled(saving)
+            .fullScreenCover(item:$editingEntry,onDismiss:{
+                if let previousFilm {UserDefaults.standard.set(previousFilm,forKey:"compactFilmStock")}
+                else {UserDefaults.standard.removeObject(forKey:"compactFilmStock")}
+                if let previousPaper {UserDefaults.standard.set(previousPaper,forKey:"compactPaperStock")}
+                else {UserDefaults.standard.removeObject(forKey:"compactPaperStock")}
+                onArchiveChanged?()
+            }) { original in
+                ContentView(filmEditEntry:original,onFilmEditSaved:{ updated in
+                    let base=batchEntries.indices.contains(resultIndex) ? batchEntries[resultIndex] : entry
+                    editedEntries[base.id]=updated
+                    onArchiveChanged?()
+                })
+            }
             .alert("提示",isPresented:Binding(get:{message != nil},set:{if !$0 {message=nil}})) {
                 Button("确定",role:.cancel) {message=nil}
             } message: {Text(message ?? "")}
