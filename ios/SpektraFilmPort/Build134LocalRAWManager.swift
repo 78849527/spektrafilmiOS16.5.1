@@ -503,6 +503,8 @@ struct FilmDarkroomView: View {
     private struct PrintPresentation:Identifiable {
         let entry:FilmPrintStore.Entry
         let batch:[FilmPrintStore.Entry]
+        var archiveBrowsing=false
+        var immersive=false
         var id:String {entry.id}
     }
     @State private var viewingPrint:PrintPresentation?
@@ -604,8 +606,8 @@ struct FilmDarkroomView: View {
             }
             .preferredColorScheme(.dark)
             .interactiveDismissDisabled(running || model.busy)
-            .sheet(item:$viewingPrint) { print in
-                FilmPrintDetail(entry:print.entry,model:model,batchEntries:print.batch)
+            .fullScreenCover(item:$viewingPrint,onDismiss:{reloadPrints()}) { print in
+                FilmPrintDetail(entry:print.entry,model:model,batchEntries:print.batch,archiveBrowsing:print.archiveBrowsing,startsImmersive:print.immersive,onArchiveChanged:{reloadPrints()})
             }
             .overlay {
                 if let revealing {FilmDevelopReveal(entry:revealing).id(revealing.id)}
@@ -648,6 +650,8 @@ struct FilmDarkroomView: View {
                         selectedPrints.removeAll()
                     }
                 } else {
+                    Button {if let first=prints.first {viewingPrint=PrintPresentation(entry:first,batch:prints,archiveBrowsing:true,immersive:true)}} label: {Label("浏览",systemImage:"rectangle.on.rectangle")}
+                        .disabled(prints.isEmpty)
                     Spacer()
                     Button("批量管理") {
                         selectedPrints.removeAll()
@@ -668,7 +672,7 @@ struct FilmDarkroomView: View {
                                     if selectedPrints.contains(print.id) {selectedPrints.remove(print.id)}
                                     else {selectedPrints.insert(print.id)}
                                 } else {
-                                    viewingPrint=PrintPresentation(entry:print,batch:[])
+                                    viewingPrint=PrintPresentation(entry:print,batch:prints,archiveBrowsing:true)
                                 }
                             } label: {
                                 FilmPrintImage(url:print.url,maxPixelSize:320)
