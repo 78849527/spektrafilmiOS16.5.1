@@ -107,6 +107,18 @@ private enum NativeCameraAspectCrop {
     }
 }
 
+private extension AVCaptureVideoOrientation {
+    static func fromDevice(_ value:UIDeviceOrientation) -> AVCaptureVideoOrientation? {
+        switch value {
+        case .portrait:return .portrait
+        case .portraitUpsideDown:return .portraitUpsideDown
+        case .landscapeLeft:return .landscapeRight
+        case .landscapeRight:return .landscapeLeft
+        default:return nil
+        }
+    }
+}
+
 private final class NativePreviewSurface:UIView {
     override class var layerClass:AnyClass {AVCaptureVideoPreviewLayer.self}
     var previewLayer:AVCaptureVideoPreviewLayer {
@@ -120,11 +132,24 @@ private struct NativeCameraPreview:UIViewRepresentable {
         view.backgroundColor = .black
         view.previewLayer.session=session
         view.previewLayer.videoGravity = .resizeAspectFill
-        view.previewLayer.connection?.videoOrientation = .portrait
+        if let connection=view.previewLayer.connection,connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
+        }
         return view
     }
     func updateUIView(_ view:NativePreviewSurface,context:Context) {
         if view.previewLayer.session !== session {view.previewLayer.session=session}
+        // Preview follows the interface (not physical device rotation when
+        // the UI is portrait-locked); the photo output uses shutter-time pose.
+        if let connection=view.previewLayer.connection,connection.isVideoOrientationSupported,
+           let orientation=view.window?.windowScene?.interfaceOrientation {
+            switch orientation {
+            case .landscapeLeft:connection.videoOrientation = .landscapeLeft
+            case .landscapeRight:connection.videoOrientation = .landscapeRight
+            case .portraitUpsideDown:connection.videoOrientation = .portraitUpsideDown
+            default:connection.videoOrientation = .portrait
+            }
+        }
     }
 }
 
@@ -390,7 +415,7 @@ private final class NativeCameraController:NSObject,ObservableObject {
         guard !capturing,flashAvailable else{return}
         flashEnabled.toggle()
     }
-    func capture() {
+    func capture(orientation:AVCaptureVideoOrientation = .portrait) {
         guard active,ready,!capturing else {
             errorMessage="相机尚未准备好"
             return
@@ -420,6 +445,9 @@ private final class NativeCameraController:NSObject,ObservableObject {
             if wantedFormat == .raw && raw == nil {
                 self.finishFailure("当前镜头不支持 Bayer RAW；未静默拍成 JPEG")
                 return
+            }
+            if let connection=self.output.connection(with:.video),connection.isVideoOrientationSupported {
+                connection.videoOrientation=orientation
             }
             let codec:AVVideoCodecType=wantedFormat == .heic ? .hevc : .jpeg
             let dictionary:[String:Any]=[AVVideoCodecKey:codec]
@@ -497,6 +525,7 @@ struct NativeCameraScreen:View {
     let onCapture:(NextLevelCapturedPhoto,Bool)->String?
     @StateObject private var camera=NativeCameraController()
     @State private var savedRAWCount=0
+    @State private var captureOrientation:AVCaptureVideoOrientation = .portrait
     let filmMode:Bool
     var onFilmSettings:(()->Void)? = nil
     private var minimalFilmCamera:some View {
@@ -536,7 +565,7 @@ struct NativeCameraScreen:View {
                     Spacer()
                     Button {
                         guard camera.format == .raw,camera.rawAvailable else {return}
-                        camera.capture()
+                        camera.capture(orientation:AVCaptureVideoOrientation.fromDevice(UIDevice.current.orientation) ?? captureOrientation)
                     } label: {
                         Circle().strokeBorder(gold,lineWidth:2)
                             .background(Circle().fill(camera.capturing ? Color.gray : Color.white).padding(7))
@@ -662,7 +691,7 @@ struct NativeCameraScreen:View {
                 .padding(.horizontal,16)
                 HStack {
                     Spacer()
-                    Button {camera.capture()} label: {
+                    Button {camera.capture(orientation:AVCaptureVideoOrientation.fromDevice(UIDevice.current.orientation) ?? captureOrientation)} label: {
                         Circle().strokeBorder(.white,lineWidth:5)
                             .background(Circle().fill(camera.capturing
                                 ? .gray : .white).padding(7))
@@ -699,7 +728,12 @@ struct NativeCameraScreen:View {
             .padding(.vertical,12)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for:UIDevice.orientationDidChangeNotification)) { _ in
+            if let value=AVCaptureVideoOrientation.fromDevice(UIDevice.current.orientation) {captureOrientation=value}
+        }
         .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            if let value=AVCaptureVideoOrientation.fromDevice(UIDevice.current.orientation) {captureOrientation=value}
             camera.onCapture={ photo in
                 if let error=onCapture(photo,filmMode) {
                     camera.errorMessage="照片归档失败："+error
@@ -710,7 +744,7 @@ struct NativeCameraScreen:View {
             }
             camera.start()
         }
-        .onDisappear {camera.stop()}
+        .onDisappear {camera.stop();UIDevice.current.endGeneratingDeviceOrientationNotifications()}
         .alert("原生相机提示",isPresented:Binding(
             get:{camera.errorMessage != nil},
             set:{if !$0 {camera.errorMessage=nil}}
