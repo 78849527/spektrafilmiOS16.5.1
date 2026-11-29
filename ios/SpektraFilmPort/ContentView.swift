@@ -1823,6 +1823,13 @@ final class PhotoEditorModel: ObservableObject {
 
     private var pendingFilmPrintRecipe:FilmPrintStore.Recipe?
 
+    func endFilmPrintEdit() {
+        pendingFilmPrintRecipe=nil
+        invalidateSimulation()
+        originalMetalPreviewVersion &+= 1
+        PhotoProcessor.clearTransientCaches()
+    }
+
     func beginFilmPrintEdit(_ entry:FilmPrintStore.Entry) throws {
         guard !busy,let recipe=entry.recipe,recipe.presetVersion==1,
               let raw=try Build134LocalRAWStorage.list().first(where:{$0.url.lastPathComponent==recipe.rawName}),
@@ -2066,6 +2073,7 @@ final class PhotoEditorModel: ObservableObject {
                 "当前胶片或相纸材料不可用；RAW 原片保留，未启动错误的默认冲印"
             )
         }
+        let restoringAdjustment=pendingFilmPrintRecipe?.adjustments != nil
         if let recipe=pendingFilmPrintRecipe {
             pendingFilmPrintRecipe=nil
             if let adjustment=recipe.adjustments {
@@ -2084,7 +2092,7 @@ final class PhotoEditorModel: ObservableObject {
         spatialDIRSourceConvolutionEnabled=true
         hanatosOriginalPrecisionEnabled=true
         originalScannerEnabled=true
-        if !SpectralPhysics.isPositiveFilm(filmID) {
+        if !restoringAdjustment && !SpectralPhysics.isPositiveFilm(filmID) {
             originalPrintOpticsEnabled=true
         }
         scannerCAM16Enabled=false
@@ -4109,7 +4117,7 @@ struct ContentView: View {
             .safeAreaInset(edge:.top,spacing:0) {
                 if let entry=filmEditEntry {
                     HStack {
-                        Button("返回") {dismissFilmEditor()}
+                        Button("返回") {model.endFilmPrintEdit();dismissFilmEditor()}
                             .disabled(model.busy)
                         Spacer()
                         Text("成片编辑").font(.headline)
@@ -4119,6 +4127,7 @@ struct ContentView: View {
                                 do {
                                     let updated=try await model.saveFilmPrintEdit(entry)
                                     onFilmEditSaved?(updated)
+                                    model.endFilmPrintEdit()
                                     dismissFilmEditor()
                                 } catch {message=error.localizedDescription}
                             }
