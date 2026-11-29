@@ -150,7 +150,7 @@ struct FilmDevelopReveal:View {
             VStack(spacing:18) {
                 Image(systemName:"film").font(.system(size:23)).foregroundColor(Color(red:0.86,green:0.73,blue:0.48))
                 Text("DEVELOPING").font(.system(size:11,weight:.semibold,design:.monospaced)).tracking(3).foregroundColor(.white.opacity(0.65))
-                if let image=UIImage(contentsOfFile:entry.url.path) {
+                if let image=FilmPrintStore.preview(entry.url,maxPixelSize:1600) {
                     Image(uiImage:image).resizable().scaledToFit()
                         .blur(radius:revealed ? 0 : 22)
                         .opacity(revealed ? 1 : 0.08)
@@ -174,8 +174,10 @@ struct FilmPrintDetail: View {
     @ObservedObject var model:PhotoEditorModel
     var batchEntries:[FilmPrintStore.Entry] = []
     var archiveBrowsing=false
+    var startsImmersive=false
     var onArchiveChanged: (() -> Void)? = nil
     @State private var immersive=false
+    @State private var didInitializeViewer=false
     @State private var editingEntry:FilmPrintStore.Entry?
     @State private var editedEntries:[String:FilmPrintStore.Entry]=[:]
     @State private var previousFilm:String?
@@ -200,12 +202,13 @@ struct FilmPrintDetail: View {
                 }.padding(.top,12) }
                 Spacer(minLength:0)
                 TabView(selection:$resultIndex) {
-                    ForEach(Array((batchEntries.isEmpty ? [entry] : batchEntries).enumerated()),id:\.offset) { pair in
-                        FilmPrintImage(url:(editedEntries[pair.element.id] ?? pair.element).url,maxPixelSize:1600)
+                    ForEach((batchEntries.isEmpty ? [entry] : batchEntries).indices,id:\.self) { index in
+                        let item=(batchEntries.isEmpty ? [entry] : batchEntries)[index]
+                        FilmPrintImage(url:(editedEntries[item.id] ?? item).url,maxPixelSize:1600)
                             .frame(maxWidth:.infinity,maxHeight:.infinity)
                             .contentShape(Rectangle())
                             .onTapGesture {if !saving && !model.busy {immersive.toggle()}}
-                            .tag(pair.offset)
+                            .tag(index)
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode:.never))
@@ -277,7 +280,7 @@ struct FilmPrintDetail: View {
                 }
                 }
             }.padding(.bottom,immersive ? 0 : 16)
-            .padding(.horizontal,16)
+            .padding(.horizontal,immersive ? 0 : 16)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color.black.ignoresSafeArea())
             .tint(gold)
@@ -289,6 +292,13 @@ struct FilmPrintDetail: View {
             .toolbar {
                 ToolbarItem(placement:.navigationBarTrailing) {
                     Button(archiveBrowsing || batchEntries.isEmpty ? "完成" : "返回冲印房") {dismiss()}.disabled(saving || model.busy)
+                }
+            }
+            .onAppear {
+                if !didInitializeViewer {
+                    resultIndex=batchEntries.firstIndex(where:{$0.id==entry.id}) ?? 0
+                    immersive=startsImmersive
+                    didInitializeViewer=true
                 }
             }
             .interactiveDismissDisabled(saving)
