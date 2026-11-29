@@ -498,7 +498,12 @@ struct FilmDarkroomView: View {
     @State private var failures:[String] = []
     @State private var prints:[FilmPrintStore.Entry] = []
     @State private var showPrints=false
-    @State private var viewingPrint:FilmPrintStore.Entry?
+    private struct PrintPresentation:Identifiable {
+        let entry:FilmPrintStore.Entry
+        let batch:[FilmPrintStore.Entry]
+        var id:String {entry.id}
+    }
+    @State private var viewingPrint:PrintPresentation?
     @State private var revealing:FilmPrintStore.Entry?
     @State private var deletion:Deletion?
     private enum Deletion:Identifiable {
@@ -589,7 +594,7 @@ struct FilmDarkroomView: View {
             .preferredColorScheme(.dark)
             .interactiveDismissDisabled(running || model.busy)
             .sheet(item:$viewingPrint) { print in
-                FilmPrintDetail(entry:print,model:model)
+                FilmPrintDetail(entry:print.entry,model:model,batchEntries:print.batch)
             }
             .overlay {
                 if let revealing {FilmDevelopReveal(entry:revealing).id(revealing.id)}
@@ -624,7 +629,7 @@ struct FilmDarkroomView: View {
             LazyVGrid(columns:[GridItem(.flexible()),GridItem(.flexible())],spacing:12) {
                 ForEach(prints) { print in
                     VStack(spacing:4) {
-                        Button {viewingPrint=print} label: {
+                        Button {viewingPrint=PrintPresentation(entry:print,batch:[])} label: {
                             FilmPrintImage(url:print.url,maxPixelSize:320)
                                 .frame(maxWidth:.infinity)
                                 .clipShape(RoundedRectangle(cornerRadius:4))
@@ -773,6 +778,7 @@ struct FilmDarkroomView: View {
         Task { @MainActor in
             defer {running=false;model.busy=false;revealing=nil}
             var completed=0
+            var results:[FilmPrintStore.Entry]=[]
             for (index,entry) in jobs.enumerated() {
                 progress="快速精细冲印 \(index+1) / \(jobs.count)"
                 do {
@@ -785,7 +791,7 @@ struct FilmDarkroomView: View {
                         return try FilmPrintStore.archive(file,recipe:recipe)
                     }.value
                     completed+=1
-                    selected.remove(entry.id)
+                    results.append(print)
                     reloadPrints()
                     revealing=print
                     try? await Task.sleep(nanoseconds:2_550_000_000)
@@ -795,7 +801,14 @@ struct FilmDarkroomView: View {
                 }
             }
             progress="已冲印 \(completed) / \(jobs.count) 张"
-            if completed>0 {showPrints=true}
+            if let first=results.first {
+                // Keep the original selection and film/paper settings for another print.
+                // Release the job lock before presenting the result and enabling export.
+                revealing=nil
+                running=false
+                model.busy=false
+                viewingPrint=PrintPresentation(entry:first,batch:results)
+            }
         }
     }
 }
