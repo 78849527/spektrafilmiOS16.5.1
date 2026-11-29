@@ -44,6 +44,7 @@ struct FloatingEditorWorkspace: View {
     let onRunBuild133RAWMemory: (Int) -> Void
     let onDiagnosticSheetDismissed: () -> Void
     let onCaptureBuild77Evidence: () -> Void
+    var filmPrintEditing=false
 
     @State private var originalHeld = false
     // Only the photo and toolbar mount initially on iOS 16.5.1.
@@ -869,6 +870,7 @@ struct FloatingEditorWorkspace: View {
                 photoScale=1
                 compareFraction=0.5
                 pendingSourceMode=nil
+                if filmPrintEditing && model.hasPhoto && !unifiedEditorExpanded {openUnifiedEditor()}
             }
             .confirmationDialog("原版像素输入检测",isPresented:$sourceInputCompatibilityAlert,
                                 titleVisibility:.visible) {
@@ -1020,6 +1022,7 @@ struct FloatingEditorWorkspace: View {
 
     private var bottomToolbar: some View {
         HStack(spacing: 7) {
+            if !filmPrintEditing {
             toolButton("camera.fill", name: "NextLevel 专业拍照并直接冲印", action: onOpenCamera)
                 .disabled(model.busy)
             Menu {
@@ -1053,6 +1056,7 @@ struct FloatingEditorWorkspace: View {
 
             toolButton("folder", name: "从文件导入照片", action: onOpenPhotoFile)
                 .disabled(model.busy)
+            }
             if model.rawOriginalSourceActive &&
                model.sourcePhysicalDirectEnabled &&
                model.capturedRAWURL != nil {
@@ -1063,7 +1067,7 @@ struct FloatingEditorWorkspace: View {
                               model.simulationAwaitingCurrentSettings ||
                               model.rawCropReferencePreview == nil)
             }
-            toolButton("cube", name: "导入 .cube LUT", action: onOpenLUT)
+            if !filmPrintEditing {toolButton("cube", name: "导入 .cube LUT", action: onOpenLUT)}
             // Keep both original buttons in place. Each opens a size menu:
             // original unchanged; smart up to 12MP/live OS headroom,
             // economy 30% up to 7.2MP, five explicit fixed output caps.
