@@ -4,7 +4,7 @@ import Foundation
 enum FilmDarkroomEngine {
     static let previewLongEdge=960
 
-    static func develop(_ url:URL,filmID:String,targetPaper:String?,quick:Bool=false) throws -> URL {
+    static func develop(_ url:URL,filmID:String,targetPaper:String?,quick:Bool=false, adjusted:OriginalSourcePhysicalImage.Parameters?=nil, crop:Build141RAWPreCrop.Selection?=nil) throws -> URL {
         guard Build134LocalRAWStorage.isManaged(url),
               let kind=try Build79RAWSignature.probeFile(url),
               kind == .dng || kind == .raf else {
@@ -22,7 +22,14 @@ enum FilmDarkroomEngine {
         settings.sourceGrain.active=true
         settings.sourceGrain.numbaSeed=8888
         settings.filmHalation.active=true
+        if let adjusted {
+            guard adjusted.filmID==filmID,adjusted.paperID==paperID else {
+                throw Build134LocalRAWStorage.Failure.invalid("成片配方与胶卷相纸不一致")
+            }
+            settings=adjusted
+        }
         try settings.validate()
+        try crop?.validate()
         return try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:quick ? "film_darkroom_preview" : "film_darkroom_export") {
             try autoreleasepool {
                 P1OriginalRawACESIngress.clearAllInputCaches(reason:"film_darkroom")
@@ -33,12 +40,12 @@ enum FilmDarkroomEngine {
                 let frame:OriginalSourcePixelIO.Frame
                 if quick {
                     // Linear ACES16 reduction BEFORE original Float64 optical work.
-                    frame=try P1OriginalRawACESIngress.developPreviewCandidate(
-                        url,opticalSettings:settings,maxLongEdge:previewLongEdge
-                    )
+                    frame=try P1OriginalRawACESIngress.developPreviewWithGeometry(
+                        url,opticalSettings:settings,maxLongEdge:previewLongEdge,crop:crop
+                    ).frame
                 } else {
                     frame=try P1OriginalRawACESIngress.developSourceCandidate(
-                        url,opticalSettings:settings,crop:nil
+                        url,opticalSettings:settings,crop:crop
                     )
                 }
                 // The existing Float64 frame is already resident. Admit
