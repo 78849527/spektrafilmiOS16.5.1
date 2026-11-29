@@ -4110,7 +4110,7 @@ struct ContentView: View {
                 if let entry=filmEditEntry {
                     HStack {
                         Button("返回") {dismissFilmEditor()}
-                            .disabled(model.busy || model.simulationAwaitingCurrentSettings)
+                            .disabled(model.busy)
                         Spacer()
                         Text("成片编辑").font(.headline)
                         Spacer()
