@@ -1,3 +1,4 @@
+# Build163 explicit Round4 v2 UI cleanup IPA trigger at commit 73f5452417845bd38726101f9a68d18475f5ec7a.
 # Build163 IPA trigger for the requested optimization commit 96be443.
 # Build163 runner retry: use Intel macOS when the default hosted runner queue stalls; iPhoneOS target remains arm64.
 # Build163 retry: restore Swift generic delimiters and preserve the B102 colour-matrix regression.
