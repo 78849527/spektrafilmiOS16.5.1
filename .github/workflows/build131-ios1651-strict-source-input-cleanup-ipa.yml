@@ -607,6 +607,9 @@ jobs:
                 'ios/SpektraFilmPort/OriginalSourceFilmHalation.swift',
                 'ios/SpektraFilmPort/OriginalHanatosResponse.swift',
                 'ios/SpektraFilmPort/OriginalSourceCameraOptics.swift',
+                # Build163 explicitly requested scoped performance and RAW WB paths.
+                'ios/SpektraFilmPort/Build80OriginalRAWWhiteBalance.swift',
+                'ios/SpektraFilmPort/OriginalScannerMath.swift',
                 'ios/SpektraFilmPort/SpectralPhysics.swift'
               }]
           assert not forbidden, 'Build116 unexpectedly changed unapproved original modules: '+str(forbidden)
