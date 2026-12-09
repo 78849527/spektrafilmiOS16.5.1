@@ -1031,7 +1031,7 @@ struct FloatingEditorWorkspace: View {
     }
 
     private var bottomToolbar: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 4) {
             toolButton("camera.fill", name: "NextLevel 专业拍照并直接冲印", action: onOpenCamera)
                 .disabled(model.busy)
             Menu {
@@ -1049,13 +1049,15 @@ struct FloatingEditorWorkspace: View {
                 }
             } label: {
                 Image(systemName:"externaldrive")
-                    .frame(width:33,height:40)
+                    .frame(width:30,height:40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("本机 RAW：分享或删除")
             .disabled(model.busy)
             PhotosPicker(selection: $selectedPhoto, matching: .images) {
                 Image(systemName: "photo")
+                    .frame(width: 30, height: 40)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("从相册导入照片")
             .disabled(model.busy)
@@ -1099,7 +1101,7 @@ struct FloatingEditorWorkspace: View {
                 }
             } label: {
                 Image(systemName: "square.and.arrow.down")
-                    .frame(width: 33, height: 40)
+                    .frame(width: 30, height: 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("保存相册：原尺寸、智能、省内存及五档固定像素")
@@ -1143,7 +1145,7 @@ struct FloatingEditorWorkspace: View {
                 }
             } label: {
                 Image(systemName: "square.and.arrow.up")
-                    .frame(width: 33, height: 40)
+                    .frame(width: 30, height: 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("分享存储：JPEG 或 TIFF16，原尺寸及 720 至 1200 万像素固定档位")
@@ -1178,7 +1180,7 @@ struct FloatingEditorWorkspace: View {
         .font(.system(size: 17, weight: .medium))
         .foregroundColor(.primary)
         .buttonStyle(.plain)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .frame(height: 46)
          .background(Color(uiColor: .secondarySystemBackground).opacity(0.88),
                     in: RoundedRectangle(cornerRadius: 15))
@@ -1188,7 +1190,7 @@ struct FloatingEditorWorkspace: View {
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .frame(width: 33, height: 40)
+                .frame(width: 30, height: 40)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(name)
@@ -1210,7 +1212,7 @@ struct FloatingEditorWorkspace: View {
                 .accessibilityLabel("查看完整状态及 Metal 数值诊断报告")
             }
             inputCompatibilityBanner
-            if model.hasPhoto {
+            if model.hasPhoto && !unifiedEditorExpanded {
                 Text(originalHeld ? "原图" :
                      (model.simulationAwaitingCurrentSettings ||
                       model.processedPreview == nil
@@ -1262,33 +1264,49 @@ struct FloatingEditorWorkspace: View {
         Button {
             sourceInputCompatibilityAlert=true
         } label: {
-            HStack(alignment:.center,spacing:7) {
-                Image(systemName:model.photoDirectInputReady
-                      ? "checkmark.shield" : "info.circle")
-                    .font(.caption2)
-                VStack(alignment:.leading,spacing:2) {
+            if model.photoDirectInputReady {
+                HStack(alignment:.center,spacing:5) {
+                    Image(systemName:"checkmark.shield")
+                        .font(.system(size:10))
+                        .foregroundColor(.accentColor)
                     Text(model.photoInputSummary)
                         .font(.system(size:10,weight:.medium))
                         .lineLimit(1)
-                    Text(model.photoDirectInputReady
-                         ? "原版像素输入预检通过"
-                         : (model.rawFastModeActive
-                            ? "RAW 可直接冲印；精确直连优先选 Float32 TIFF 副本"
-                            : (model.photoP3ConversionPossible
-                                ? "P3 需明确转换为 sRGB；点此转换"
-                                : "原版像素输入不可用；点此查看原因")))
-                        .font(.system(size:10))
-                        .lineLimit(1)
+                    Image(systemName:"chevron.right")
+                        .font(.system(size:9))
+                        .foregroundColor(.secondary)
                 }
-                Spacer(minLength:0)
-                Image(systemName:"chevron.right")
-                    .font(.caption2)
+                .foregroundColor(.primary)
+                .padding(.horizontal,10)
+                .frame(height:24)
+                .background(Color(uiColor:.secondarySystemBackground)
+                            .opacity(0.86),in:Capsule())
+            } else {
+                HStack(alignment:.center,spacing:7) {
+                    Image(systemName:"info.circle")
+                        .font(.caption2)
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(model.photoInputSummary)
+                            .font(.system(size:10,weight:.medium))
+                            .lineLimit(1)
+                        Text(model.rawFastModeActive
+                                ? "RAW 可直接冲印；精确直连优先选 Float32 TIFF 副本"
+                                : (model.photoP3ConversionPossible
+                                    ? "P3 需明确转换为 sRGB；点此转换"
+                                    : "原版像素输入不可用；点此查看原因"))
+                            .font(.system(size:10))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength:0)
+                    Image(systemName:"chevron.right")
+                        .font(.caption2)
+                }
+                .foregroundColor(.primary)
+                .padding(.horizontal,9)
+                .frame(height:42)
+                .background(Color(uiColor:.secondarySystemBackground)
+                            .opacity(0.94),in:RoundedRectangle(cornerRadius:9))
             }
-            .foregroundColor(.primary)
-            .padding(.horizontal,9)
-            .frame(height:42)
-            .background(Color(uiColor:.secondarySystemBackground)
-                        .opacity(0.94),in:RoundedRectangle(cornerRadius:9))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("当前照片：\(model.photoInputSummary)。\(model.photoInputExplanation)")
@@ -1942,7 +1960,7 @@ struct FloatingEditorWorkspace: View {
 
     private func editorTab(_ page: EditorPage) -> some View {
         Button { selectEditorPage(page) } label: {
-            Text(page.rawValue)
+            Text(page == .film ? "配方" : page.rawValue)
                 .font(.system(size: 12, weight: .semibold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.9)
@@ -2012,10 +2030,10 @@ struct FloatingEditorWorkspace: View {
         }.prefix(5).map{$0}
     }
     private var quickSavedRecipes:[Build126Recipe] {
-        Array(model.savedRecipes.sorted {
+        model.savedRecipes.sorted {
             if $0.favorite != $1.favorite {return $0.favorite}
             return $0.modifiedAt > $1.modifiedAt
-        }.prefix(2))
+        }
     }
 
     private func selectRecipeFromShelf(_ recipe:Build126Recipe) {
@@ -2034,68 +2052,10 @@ struct FloatingEditorWorkspace: View {
     private var filmSelectionContent:AnyView {
         AnyView(
             ScrollView(.vertical) {
-                VStack(alignment:.leading,spacing:9) {
-                    materialCardRow("胶片 · FILM",
-                                    items:films,selection:$selectedFilmID,
-                                    film:true)
-                    if isReversal {
-                        HStack(spacing:6) {
-                            Image(systemName:"film")
-                            Text("反转片：原版直扫，不使用相纸")
-                        }
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal,5)
-                        .frame(minHeight:31)
-                    } else {
-                        materialCardRow("相纸 · PAPER",
-                                        items:media,selection:$selectedPaperID,
-                                        film:false)
-                    }
-                    HStack(spacing:5) {
-                        Text("常用胶片")
-                            .font(.caption2).fontWeight(.semibold)
-                        Spacer()
-                        Text("收藏优先 · 最近使用")
-                            .font(.system(size:10)).foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal,4)
-                    if quickFilmStocks.isEmpty {
-                        Text("点胶片卡片右上角 ☆ 收藏，选择过的胶片也会显示在这里。")
-                            .font(.system(size:10))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal,4)
-                    } else {
-                        ScrollView(.horizontal,showsIndicators:false) {
-                            LazyHStack(spacing:6) {
-                                ForEach(quickFilmStocks) { stock in
-                                    Button {
-                                        guard !model.busy else {return}
-                                        recordRecentFilm(stock.id)
-                                        if selectedFilmID != stock.id {
-                                            selectedFilmID=stock.id
-                                        }
-                                    } label: {
-                                        Text(stock.name)
-                                            .font(.system(size:11,weight:.medium))
-                                            .fixedSize(horizontal:false,vertical:true)
-                                            .padding(.horizontal,10)
-                                            .frame(minHeight:30)
-                                            .background(selectedFilmID==stock.id
-                                                ? Color.accentColor.opacity(0.16)
-                                                : Color.primary.opacity(0.06),
-                                                in:RoundedRectangle(cornerRadius:8))
-                                    }
-                                    .disabled(model.busy)
-                                    .accessibilityLabel("选择常用胶片 " + stock.name)
-                                }
-                            }
-                        }
-                    }
-                    Divider()
+                VStack(alignment:.leading,spacing:8) {
                     HStack(spacing:5) {
                         Text("我的冲印配方")
-                            .font(.caption2).fontWeight(.semibold)
+                            .font(.caption).fontWeight(.semibold)
                         Spacer()
                         Button("查看全部／保存") {onOpenRecipes()}
                             .font(.system(size:11,weight:.semibold))
@@ -2103,10 +2063,11 @@ struct FloatingEditorWorkspace: View {
                     }
                     .padding(.horizontal,4)
                     if quickSavedRecipes.isEmpty {
-                        Text("调出满意照片后，可在这里保存完整冲印参数。")
-                            .font(.system(size:10))
+                        Text("调出满意照片后，点右上角「查看全部／保存」即可存下完整冲印配方。")
+                            .font(.system(size:11))
                             .foregroundColor(.secondary)
                             .padding(.horizontal,4)
+                            .padding(.vertical,4)
                     } else {
                         ForEach(quickSavedRecipes) { recipe in
                             Button {selectRecipeFromShelf(recipe)} label: {
@@ -2129,9 +2090,11 @@ struct FloatingEditorWorkspace: View {
                                     if recipe.favorite {
                                         Image(systemName:"star.fill")
                                             .font(.caption2)
+                                            .foregroundColor(.accentColor)
                                     }
                                     Text("应用")
                                         .font(.caption2).fontWeight(.semibold)
+                                        .foregroundColor(.accentColor)
                                 }
                                 .padding(6)
                                 .background(Color.primary.opacity(0.06),
@@ -2144,15 +2107,81 @@ struct FloatingEditorWorkspace: View {
                             .accessibilityLabel("应用保存的冲印配方 " + recipe.name)
                         }
                     }
-                    Button(action:onOpenCatalog) {
-                        HStack {
-                            Image(systemName:"list.bullet.rectangle")
-                            Text("查看全部 28 款原版材料及参数")
+                    Divider()
+                    DisclosureGroup("胶片目录与收藏管理") {
+                        VStack(alignment:.leading,spacing:8) {
+                            materialCardRow("胶片 · FILM",
+                                            items:films,selection:$selectedFilmID,
+                                            film:true)
+                            if isReversal {
+                                HStack(spacing:6) {
+                                    Image(systemName:"film")
+                                    Text("反转片：原版直扫，不使用相纸")
+                                }
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal,5)
+                                .frame(minHeight:28)
+                            } else {
+                                materialCardRow("相纸 · PAPER",
+                                                items:media,selection:$selectedPaperID,
+                                                film:false)
+                            }
+                            HStack(spacing:5) {
+                                Text("常用胶片")
+                                    .font(.caption2).fontWeight(.semibold)
+                                Spacer()
+                                Text("收藏优先 · 最近使用")
+                                    .font(.system(size:10)).foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal,4)
+                            if quickFilmStocks.isEmpty {
+                                Text("点胶片卡片右上角 ☆ 收藏，选择过的胶片也会显示在这里。")
+                                    .font(.system(size:10))
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal,4)
+                            } else {
+                                ScrollView(.horizontal,showsIndicators:false) {
+                                    LazyHStack(spacing:6) {
+                                        ForEach(quickFilmStocks) { stock in
+                                            Button {
+                                                guard !model.busy else {return}
+                                                recordRecentFilm(stock.id)
+                                                if selectedFilmID != stock.id {
+                                                    selectedFilmID=stock.id
+                                                }
+                                            } label: {
+                                                Text(stock.name)
+                                                    .font(.system(size:11,weight:.medium))
+                                                    .fixedSize(horizontal:false,vertical:true)
+                                                    .padding(.horizontal,10)
+                                                    .frame(minHeight:30)
+                                                    .background(selectedFilmID==stock.id
+                                                        ? Color.accentColor.opacity(0.16)
+                                                        : Color.primary.opacity(0.06),
+                                                        in:RoundedRectangle(cornerRadius:8))
+                                            }
+                                            .disabled(model.busy)
+                                            .accessibilityLabel("选择常用胶片 " + stock.name)
+                                        }
+                                    }
+                                }
+                            }
+                            Button(action:onOpenCatalog) {
+                                HStack {
+                                    Image(systemName:"list.bullet.rectangle")
+                                    Text("查看全部 28 款原版材料及参数")
+                                }
+                                .font(.caption2)
+                                .frame(maxWidth:.infinity,minHeight:27)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .font(.caption2)
-                        .frame(maxWidth:.infinity,minHeight:27)
+                        .padding(.top,6)
                     }
-                    .buttonStyle(.plain)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal,4)
                 }
                 .padding(.horizontal,9)
                 .padding(.top,8)
@@ -2329,13 +2358,16 @@ struct FloatingEditorWorkspace: View {
     private var dailyAdjustmentControls: AnyView {
         AnyView(
             VStack(alignment:.leading,spacing:5) {
-                currentMaterialSummary
+                if editorTallMode {
+                    currentMaterialSummary
+                }
                 HStack(spacing: 5) {
                     ForEach(DailyCategory.allCases,id:\.self) { category in
                         dailyCategoryTab(category)
                     }
                 }
                 .padding(.horizontal, 8)
+                .padding(.top, editorTallMode ? 0 : 5)
                 Divider().padding(.horizontal, 8)
                 if adjustmentDetailReady {
                     ScrollView(.vertical) {
@@ -2566,7 +2598,7 @@ struct FloatingEditorWorkspace: View {
             } else if directPixelMode && !fullPhysicalMode {
                 Text("当前为 8-bit DIR 像素处理；精细冲印需要另外确认原版全光学依赖。")
                     .font(.caption2).foregroundColor(.secondary)
-            } else if fullPhysicalMode {
+            } else if fullPhysicalMode && editorTallMode {
                 Text("13MP 基础三亚层双路线已真机渲染；完整 RAW／ICC 和 Python 原版整图仍未认证。")
                     .font(.caption2).foregroundColor(.secondary)
             }
@@ -2671,16 +2703,8 @@ struct FloatingEditorWorkspace: View {
     private var processControls: AnyView {
         AnyView(
             VStack(alignment:.leading,spacing:5) {
-                currentMaterialSummary
-                processingModeBar.padding(.horizontal,10)
-                if !fullPhysicalMode {
-                    // Keep the old 8-bit DIR path available independent of
-                    // the Float64 physical button. Same confirm-first gate.
-                    sourceModeControl("8-bit 原版 DIR 像素直连（实验）",mode:.pixel)
-                        .padding(.horizontal,10)
-                }
-                // The four source gamut buttons are now an on-demand
-                // section of 拍摄, never a permanently tall global header.
+                // Keep the 4 stage tabs pinned cleanly at the top so compact mode
+                // leaves generous room to scroll stage parameters and mode controls.
                 HStack(spacing:5) {
                     processTab(.camera)
                     processTab(.film)
@@ -2688,13 +2712,24 @@ struct FloatingEditorWorkspace: View {
                     processTab(.scanner)
                 }
                 .padding(.horizontal,8)
+                .padding(.top,5)
                 Divider().padding(.horizontal,8)
                 if adjustmentDetailReady {
                     ScrollView(.vertical) {
-                        processSettings
-                            .padding(.horizontal,11)
-                            .padding(.bottom,13)
-                            .frame(maxWidth:.infinity,alignment:.leading)
+                        VStack(alignment:.leading,spacing:6) {
+                            processSettings
+                                .padding(.horizontal,11)
+                            Divider().padding(.horizontal,11)
+                            processingModeBar.padding(.horizontal,10)
+                            if !fullPhysicalMode {
+                                // Keep the old 8-bit DIR path available independent of
+                                // the Float64 physical button. Same confirm-first gate.
+                                sourceModeControl("8-bit 原版 DIR 像素直连（实验）",mode:.pixel)
+                                    .padding(.horizontal,10)
+                            }
+                        }
+                        .padding(.bottom,13)
+                        .frame(maxWidth:.infinity,alignment:.leading)
                     }
                     .frame(maxHeight:.infinity)
                 }
