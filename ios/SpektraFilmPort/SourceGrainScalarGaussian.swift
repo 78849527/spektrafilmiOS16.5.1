@@ -83,6 +83,8 @@ enum SourceGrainScalarGaussian {
         if intermediate.count != pixels {
             intermediate=[Double](repeating:0,count:pixels)
         }
+        let workers=(width>=64 && height>=64)
+            ? min(4,max(1,ProcessInfo.processInfo.activeProcessorCount)) : 1
         if sigma<3.0 {
             // Exact Python source order: reflect FIR vertical, horizontal.
             let kernel=weights(sigma)
@@ -90,88 +92,138 @@ enum SourceGrainScalarGaussian {
             // Same per-pixel accumulation order. Hoist vertical row
             // reflection outside the x loop; contiguous row spans allow
             // the compiler to eliminate repeated array bounds checks.
-            try input.withUnsafeBufferPointer { source in
-                try intermediate.withUnsafeMutableBufferPointer { target in
+            try Task.checkCancellation()
+            input.withUnsafeBufferPointer { source in
+                intermediate.withUnsafeMutableBufferPointer { target in
                     let src=source.baseAddress!,dst=target.baseAddress!
-                    for y in 0..<height {
-                        if y & 31 == 0 {try Task.checkCancellation()}
-                        let row=dst+y*width
-                        for x in 0..<width {row[x]=0.0}
-                        for k in -radius...radius {
-                            let sample=src+reflect(y+k,height)*width
-                            let weight=kernel[k+radius]
-                            for x in 0..<width {row[x]+=sample[x]*weight}
+                    func runVertical(_ yStart:Int,_ yEnd:Int) {
+                        for y in yStart..<yEnd {
+                            if y & 31 == 0 && Task.isCancelled {return}
+                            let row=dst+y*width
+                            for x in 0..<width {row[x]=0.0}
+                            for k in -radius...radius {
+                                let sample=src+reflect(y+k,height)*width
+                                let weight=kernel[k+radius]
+                                for x in 0..<width {row[x]+=sample[x]*weight}
+                            }
                         }
+                    }
+                    if workers>1 {
+                        DispatchQueue.concurrentPerform(iterations:workers) { wIdx in
+                            let y0=(height*wIdx)/workers
+                            let y1=(height*(wIdx+1))/workers
+                            runVertical(y0,y1)
+                        }
+                    } else {
+                        runVertical(0,height)
                     }
                 }
             }
+            try Task.checkCancellation()
             // All original input samples are now consumed. Interior
             // samples require no reflection; small images use edge path.
-            try intermediate.withUnsafeBufferPointer { source in
-                try input.withUnsafeMutableBufferPointer { target in
+            intermediate.withUnsafeBufferPointer { source in
+                input.withUnsafeMutableBufferPointer { target in
                     let src=source.baseAddress!,dst=target.baseAddress!
                     let start=min(radius,width),end=max(start,width-radius)
-                    for y in 0..<height {
-                        if y & 31 == 0 {try Task.checkCancellation()}
-                        let row=src+y*width,out=dst+y*width
-                        for x in 0..<width {
-                            var sum=0.0
-                            if x>=start && x<end {
-                                for k in -radius...radius {sum+=row[x+k]*kernel[k+radius]}
-                            } else {
-                                for k in -radius...radius {sum+=row[reflect(x+k,width)]*kernel[k+radius]}
+                    func runHorizontal(_ yStart:Int,_ yEnd:Int) {
+                        for y in yStart..<yEnd {
+                            if y & 31 == 0 && Task.isCancelled {return}
+                            let row=src+y*width,out=dst+y*width
+                            for x in 0..<width {
+                                var sum=0.0
+                                if x>=start && x<end {
+                                    for k in -radius...radius {sum+=row[x+k]*kernel[k+radius]}
+                                } else {
+                                    for k in -radius...radius {sum+=row[reflect(x+k,width)]*kernel[k+radius]}
+                                }
+                                out[x]=sum
                             }
-                            out[x]=sum
                         }
+                    }
+                    if workers>1 {
+                        DispatchQueue.concurrentPerform(iterations:workers) { wIdx in
+                            let y0=(height*wIdx)/workers
+                            let y1=(height*(wIdx+1))/workers
+                            runHorizontal(y0,y1)
+                        }
+                    } else {
+                        runHorizontal(0,height)
                     }
                 }
             }
+            try Task.checkCancellation()
         } else {
             // Exact original YVV recurrence, full-frame edge initial state.
             let (B,B1,B2,B3)=yvvCoefficients(sigma:sigma)
+            try Task.checkCancellation()
             try input.withUnsafeMutableBufferPointer { source in
                 try intermediate.withUnsafeMutableBufferPointer { target in
                     let src=source.baseAddress!,tmp=target.baseAddress!
-                    for y in 0..<height {
-                        if y & 31 == 0 {try Task.checkCancellation()}
-                        var s1=src[y*width]
-                        var s2=s1,s3=s1
-                        for x in 0..<width {
-                            let p=y*width+x
-                            let v=B*src[p]+B1*s1+B2*s2+B3*s3
-                            tmp[p]=v
-                            s3=s2;s2=s1;s1=v
-                        }
-                        let last=y*width+width-1
-                        s1=tmp[last];s2=s1;s3=s1
-                        for x in stride(from:width-1,through:0,by:-1) {
-                            let p=y*width+x
-                            let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
-                            tmp[p]=v
-                            s3=s2;s2=s1;s1=v
+                    func runYVVHorizontal(_ yStart:Int,_ yEnd:Int) {
+                        for y in yStart..<yEnd {
+                            if y & 31 == 0 && Task.isCancelled {return}
+                            var s1=src[y*width]
+                            var s2=s1,s3=s1
+                            for x in 0..<width {
+                                let p=y*width+x
+                                let v=B*src[p]+B1*s1+B2*s2+B3*s3
+                                tmp[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                            let last=y*width+width-1
+                            s1=tmp[last];s2=s1;s3=s1
+                            for x in stride(from:width-1,through:0,by:-1) {
+                                let p=y*width+x
+                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                                tmp[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
                         }
                     }
-                    for x in 0..<width {
-                        if x & 31 == 0 {try Task.checkCancellation()}
-                        var s1=tmp[x]
-                        var s2=s1,s3=s1
-                        for y in 0..<height {
-                            let p=y*width+x
-                            let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
-                            src[p]=v
-                            s3=s2;s2=s1;s1=v
+                    if workers>1 {
+                        DispatchQueue.concurrentPerform(iterations:workers) { wIdx in
+                            let y0=(height*wIdx)/workers
+                            let y1=(height*(wIdx+1))/workers
+                            runYVVHorizontal(y0,y1)
                         }
-                        let last=(height-1)*width+x
-                        s1=src[last];s2=s1;s3=s1
-                        for y in stride(from:height-1,through:0,by:-1) {
-                            let p=y*width+x
-                            let v=B*src[p]+B1*s1+B2*s2+B3*s3
-                            src[p]=v
-                            s3=s2;s2=s1;s1=v
+                    } else {
+                        runYVVHorizontal(0,height)
+                    }
+                    try Task.checkCancellation()
+                    func runYVVVertical(_ xStart:Int,_ xEnd:Int) {
+                        for x in xStart..<xEnd {
+                            if x & 31 == 0 && Task.isCancelled {return}
+                            var s1=tmp[x]
+                            var s2=s1,s3=s1
+                            for y in 0..<height {
+                                let p=y*width+x
+                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
+                                src[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
+                            let last=(height-1)*width+x
+                            s1=src[last];s2=s1;s3=s1
+                            for y in stride(from:height-1,through:0,by:-1) {
+                                let p=y*width+x
+                                let v=B*src[p]+B1*s1+B2*s2+B3*s3
+                                src[p]=v
+                                s3=s2;s2=s1;s1=v
+                            }
                         }
+                    }
+                    if workers>1 {
+                        DispatchQueue.concurrentPerform(iterations:workers) { wIdx in
+                            let x0=(width*wIdx)/workers
+                            let x1=(width*(wIdx+1))/workers
+                            runYVVVertical(x0,x1)
+                        }
+                    } else {
+                        runYVVVertical(0,width)
                     }
                 }
             }
+            try Task.checkCancellation()
         }
         guard input.allSatisfy({$0.isFinite}) else {
             throw Failure.invalid("原版单通道染料云 FIR/YVV 输出出现 NaN/Inf")

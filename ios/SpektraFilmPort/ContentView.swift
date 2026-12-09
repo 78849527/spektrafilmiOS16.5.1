@@ -20,8 +20,41 @@ final class PhotoEditorModel: ObservableObject {
     /// Build111 admission result for the *currently committed* photo.
     @Published var photoInputProfile: Build111PhotoInputProfile.Inspection?
     @Published var photoInputConvertedFromP3 = false
+    enum RAWWhiteBalancePreset: String, CaseIterable, Identifiable {
+        case asShot
+        case daylight
+        case tungsten
+        case custom
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .asShot: return "原片"
+            case .daylight: return "日光"
+            case .tungsten: return "钨丝灯"
+            case .custom: return "自定义"
+            }
+        }
+    }
+
     /// Explicit true RAW source; never use compatible CI preview as optical input.
     @Published var rawOriginalSourceActive = false
+    /// Step 4A: original Python linear ACES2065-1 white balance selection.
+    @Published var rawWhiteBalancePreset: RAWWhiteBalancePreset = .asShot
+    @Published var rawWhiteBalanceTemperature: Double = 6504.0
+    @Published var rawWhiteBalanceTint: Double = 1.0
+    var activeRAWWhiteBalance: P1OriginalRawACESIngress.WhiteBalance {
+        switch rawWhiteBalancePreset {
+        case .asShot: return .asShot
+        case .daylight: return .daylight
+        case .tungsten: return .tungsten
+        case .custom:
+            return .custom(
+                temperature: rawWhiteBalanceTemperature,
+                tint: rawWhiteBalanceTint
+            )
+        }
+    }
     /// Build139: default FAST optical preview from reduced linear RAW.
     /// User can explicitly opt into full source-resolution optical preview.
     /// This state never affects export, which ALWAYS develops original RAW.
@@ -1209,6 +1242,9 @@ final class PhotoEditorModel: ObservableObject {
             rawOriginalSourceActive=true
         }
         rawFullResolutionPreview=false
+        rawWhiteBalancePreset = .asShot
+        rawWhiteBalanceTemperature = 6504.0
+        rawWhiteBalanceTint = 1.0
         // Source/raw transport is preserved but stale optical simulation
         // and imported compatibility LUT must not be presented as defaults.
         lut=nil
@@ -2575,6 +2611,7 @@ final class PhotoEditorModel: ObservableObject {
                 let fullSourcePreview=rawFullResolutionPreview
                 let previewLongEdge=rawQuickPreviewLongEdge
                 let selectedCrop=rawCropSelection
+                let rawWhiteBalance=activeRAWWhiteBalance
                 status=(fullSourcePreview
                     ? "RAW 完整精细预览：原始 ACES16 → Float64"
                     : "RAW 快速预览：ACES16 \(previewLongEdge)px → Float64") +
@@ -2589,14 +2626,16 @@ final class PhotoEditorModel: ObservableObject {
                             if fullSourcePreview {
                                 frame=try P1OriginalRawACESIngress.developSourceCandidate(
                                     rawURL,opticalSettings:physical,crop:selectedCrop,
-                                    retainDecodedSource:true
+                                    retainDecodedSource:true,
+                                    whiteBalance:rawWhiteBalance
                                 )
                                 rawWidth=selectedCrop?.sourceWidth ?? frame.width
                                 rawHeight=selectedCrop?.sourceHeight ?? frame.height
                             } else {
                                 let preview=try P1OriginalRawACESIngress.developPreviewWithGeometry(
                                     rawURL,opticalSettings:physical,
-                                    maxLongEdge:previewLongEdge,crop:selectedCrop
+                                    maxLongEdge:previewLongEdge,crop:selectedCrop,
+                                    whiteBalance:rawWhiteBalance
                                 )
                                 frame=preview.frame
                                 rawWidth=preview.sourceWidth
@@ -3270,7 +3309,8 @@ final class PhotoEditorModel: ObservableObject {
         var verifiedDensityBytes:UInt64=0
         if let rawPhysicalSettings,let rawURL=capturedRAWURL,resolution.permitsRAWFullOpticalExport {
             verifiedDensityBytes=try P1OriginalRawACESIngress.verifiedExportDensityBytes(rawURL,
-                opticalSettings:rawPhysicalSettings,width:opticalWidth,height:opticalHeight,crop:inputCrop)
+                opticalSettings:rawPhysicalSettings,width:opticalWidth,height:opticalHeight,crop:inputCrop,
+                whiteBalance:activeRAWWhiteBalance)
         }
         let plan = try SafeExportResolution.capture(
             width: opticalWidth, height: opticalHeight,
@@ -3389,6 +3429,7 @@ final class PhotoEditorModel: ObservableObject {
                     )
                 }
                 let optical=try sourcePhysicalParameters()
+                let rawWhiteBalance=activeRAWWhiteBalance
                 rawPreviewTask?.cancel()
                 let url=try await Task.detached(priority:.userInitiated) {
                     try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:"jpeg_export") {
@@ -3402,7 +3443,8 @@ final class PhotoEditorModel: ObservableObject {
                         }
                         if resolution.isRAWPreOptical800 {
                             let result=try P1OriginalRawACESIngress.developPreOptical800(
-                                rawURL,opticalSettings:optical,crop:crop,plan:plan)
+                                rawURL,opticalSettings:optical,crop:crop,plan:plan,
+                                whiteBalance:rawWhiteBalance)
                             return try Build90NativeOutputWriter.write(
                                 width:result.width,height:result.height,rgb:result.rgb,
                                 options:.init(format:.jpeg,bitDepth:8,outputSpace:"sRGB",
@@ -3410,7 +3452,8 @@ final class PhotoEditorModel: ObservableObject {
                         }
                         var result=try P1OriginalRawACESIngress.developSourceCandidate(
                             rawURL,opticalSettings:optical,crop:crop,
-                            consumeConfirmedDensity:plan.committedSourceBytes>0
+                            consumeConfirmedDensity:plan.committedSourceBytes>0,
+                            whiteBalance:rawWhiteBalance
                         )
                         let resizeStart=ProcessInfo.processInfo.systemUptime
                         // Full source RAW optics are finished before
@@ -3555,6 +3598,7 @@ final class PhotoEditorModel: ObservableObject {
                     )
                 }
                 let optical=try sourcePhysicalParameters()
+                let rawWhiteBalance=activeRAWWhiteBalance
                 rawPreviewTask?.cancel()
                 let url=try await Task.detached(priority:.userInitiated) {
                     try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:"tiff16_export") {
@@ -3562,7 +3606,8 @@ final class PhotoEditorModel: ObservableObject {
                         try P1OriginalRawACESIngress.validateConfirmedExportPlan(confirmedPlan,rawURL:rawURL,opticalSettings:optical,crop:crop)
                         var result=try P1OriginalRawACESIngress.developSourceCandidate(
                             rawURL,opticalSettings:optical,crop:crop,
-                            consumeConfirmedDensity:confirmedPlan.committedSourceBytes>0
+                            consumeConfirmedDensity:confirmedPlan.committedSourceBytes>0,
+                            whiteBalance:rawWhiteBalance
                         )
                         let output=try Build136RAWOutputResize.resample(
                             width:result.width,height:result.height,rgb:result.rgb,

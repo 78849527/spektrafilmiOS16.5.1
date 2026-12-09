@@ -3217,6 +3217,9 @@ struct FloatingEditorWorkspace: View {
                                 enabled:model.hasPhoto && !model.busy,
                                 onCommit:{model.queueSpectralPreview()})
             }
+            if model.rawOriginalSourceActive {
+                rawWhiteBalanceSection
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text("效果强度").font(.caption)
@@ -3263,6 +3266,118 @@ struct FloatingEditorWorkspace: View {
                 .font(.caption2)
                 .fontWeight(.semibold)
                 .foregroundColor(.secondary)
+        }
+    }
+
+    private var rawWhiteBalanceSummary: String {
+        switch model.rawWhiteBalancePreset {
+        case .asShot: return "原片"
+        case .daylight: return "日光 6504K"
+        case .tungsten: return "钨丝灯 2850K"
+        case .custom:
+            return String(format: "%.0fK · %.2f×", model.rawWhiteBalanceTemperature, model.rawWhiteBalanceTint)
+        }
+    }
+
+    private var rawWhiteBalanceSection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            HStack {
+                Text("RAW 白平衡（ACES2065-1）").font(.caption)
+                    .onTapGesture(count: 2) {
+                        guard model.hasPhoto && !model.busy else { return }
+                        model.rawWhiteBalancePreset = .asShot
+                        model.rawWhiteBalanceTemperature = 6504.0
+                        model.rawWhiteBalanceTint = 1.0
+                        model.queueSpectralPreview()
+                    }
+                Spacer(minLength: 0)
+                Text(rawWhiteBalanceSummary)
+                    .font(.caption2).monospacedDigit()
+                    .foregroundColor(.secondary)
+            }
+            Picker("RAW 白平衡", selection: $model.rawWhiteBalancePreset) {
+                ForEach(PhotoEditorModel.RAWWhiteBalancePreset.allCases) { preset in
+                    Text(preset.title).tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!model.hasPhoto || model.busy)
+            .onChange(of: model.rawWhiteBalancePreset) { _ in
+                model.queueSpectralPreview()
+            }
+            if model.rawWhiteBalancePreset == .custom {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("色温").font(.caption)
+                            .onTapGesture(count: 2) {
+                                guard model.hasPhoto && !model.busy else { return }
+                                model.rawWhiteBalanceTemperature = 6504.0
+                                model.queueSpectralPreview()
+                            }
+                        Spacer(minLength: 0)
+                        Button {
+                            presentPrecision(
+                                title: "RAW 色温",
+                                value: $model.rawWhiteBalanceTemperature,
+                                range: 2000...10000,
+                                increment: 50,
+                                resetTo: 6504.0,
+                                unit: "K",
+                                onCommit: { model.queueSpectralPreview() }
+                            )
+                        } label: {
+                            Text(String(format: "%.0f K", model.rawWhiteBalanceTemperature))
+                                .font(.caption2).monospacedDigit()
+                                .frame(minWidth: 54, minHeight: 25, alignment: .trailing)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.hasPhoto || model.busy)
+                    }
+                    CompactOpticalSlider(
+                        value: $model.rawWhiteBalanceTemperature,
+                        range: 2000...10000,
+                        onCommit: { model.queueSpectralPreview() }
+                    )
+                    .frame(height: 24)
+                    .disabled(!model.hasPhoto || model.busy)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("色调 Tint").font(.caption)
+                            .onTapGesture(count: 2) {
+                                guard model.hasPhoto && !model.busy else { return }
+                                model.rawWhiteBalanceTint = 1.0
+                                model.queueSpectralPreview()
+                            }
+                        Spacer(minLength: 0)
+                        Button {
+                            presentPrecision(
+                                title: "RAW 色调 (Tint)",
+                                value: $model.rawWhiteBalanceTint,
+                                range: 0.5...2.0,
+                                increment: 0.02,
+                                resetTo: 1.0,
+                                unit: "×",
+                                onCommit: { model.queueSpectralPreview() }
+                            )
+                        } label: {
+                            Text(String(format: "%.2f×", model.rawWhiteBalanceTint))
+                                .font(.caption2).monospacedDigit()
+                                .frame(minWidth: 54, minHeight: 25, alignment: .trailing)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.hasPhoto || model.busy)
+                    }
+                    CompactOpticalSlider(
+                        value: $model.rawWhiteBalanceTint,
+                        range: 0.5...2.0,
+                        onCommit: { model.queueSpectralPreview() }
+                    )
+                    .frame(height: 24)
+                    .disabled(!model.hasPhoto || model.busy)
+                }
+            }
         }
     }
 

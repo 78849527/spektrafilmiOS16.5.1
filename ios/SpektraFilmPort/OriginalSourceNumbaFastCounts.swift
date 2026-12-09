@@ -182,6 +182,24 @@ struct OriginalSourceNumbaFastCounts {
         return counts
     }
 
+    /// Write counts directly into a disjoint caller-owned Int64 pointer slice
+    /// without allocating a temporary per-worker [Int64] array.
+    mutating func runOriginalTwoPhaseCountsIntoPointer(
+        rates: UnsafePointer<Double>,
+        probabilities: UnsafePointer<Double>,
+        counts: UnsafeMutablePointer<Int64>,
+        range: Range<Int>
+    ) throws {
+        for i in range {
+            if i & 4095 == 0 { try Task.checkCancellation() }
+            counts[i] = try fastPoisson(rates[i])
+        }
+        for i in range {
+            if i & 4095 == 0 { try Task.checkCancellation() }
+            counts[i] = try fastBinomial(counts[i], probability: probabilities[i])
+        }
+    }
+
     /// Reuse the caller's whole-layer storage while keeping this worker's
     /// continuous RNG stream. This is NOT the unseeded parallel route.
     mutating func runOriginalTwoPhaseCountsInto(

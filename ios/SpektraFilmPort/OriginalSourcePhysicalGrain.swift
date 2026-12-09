@@ -300,42 +300,107 @@ enum OriginalSourcePhysicalGrain {
                 // Invert only this channel's three measured layers when
                 // the production profile provides its exact channel writer.
                 // Keep 3 Float64 layers per pixel, not 9. RNG unchanged.
-                for p in 0..<pixels {
-                    let k=p*3
-                    for c in 0..<3 {inputCMY[c]=densityCMY[k+c]}
-                    if p & 4095 == 0 {try Task.checkCancellation()}
-                    if let channelWriter=measured.channelSublayersInto {
-                        try channelWriter(inputCMY,ch,&layerScratch)
-                        guard layerScratch.count==9,
-                              layerScratch[ch].isFinite,
-                              layerScratch[3+ch].isFinite,
-                              layerScratch[6+ch].isFinite else {
-                            throw Failure.invalid("原版胶片当前通道三亚层密度无效")
-                        }
-                    } else {
-                        if let sublayersInto=measured.sublayersInto {
-                            try sublayersInto(inputCMY,&layerScratch)
-                        } else {
-                            layerScratch=try measured.sublayers(inputCMY)
-                        }
-                        guard layerScratch.count==9,
-                              layerScratch.allSatisfy({$0.isFinite}) else {
-                            throw Failure.invalid("原版胶片三亚层密度未完整计算")
+                let invWorkers=(pixels>=65_536 && measured.channelSublayersInto != nil)
+                    ? min(4,max(1,ProcessInfo.processInfo.activeProcessorCount)) : 1
+                if invWorkers>1, let channelWriter=measured.channelSublayersInto {
+                    try Task.checkCancellation()
+                    let minCh=minLayers[ch],maxCh=densityMax[ch],nCh=particleN[ch]
+                    var workerErrors=[String?](repeating:nil,count:invWorkers)
+                    densityCMY.withUnsafeBufferPointer { dBuf in
+                        probabilities.withUnsafeMutableBufferPointer { pBuf in
+                            rates.withUnsafeMutableBufferPointer { rBuf in
+                                layerInputs.withUnsafeMutableBufferPointer { lBuf in
+                                    workerErrors.withUnsafeMutableBufferPointer { eBuf in
+                                        let dPtr=dBuf.baseAddress!
+                                        let pPtr=pBuf.baseAddress!
+                                        let rPtr=rBuf.baseAddress!
+                                        let lPtr=lBuf.baseAddress!
+                                        let ePtr=eBuf.baseAddress!
+                                        DispatchQueue.concurrentPerform(iterations:invWorkers) { wIdx in
+                                            let p0=(pixels*wIdx)/invWorkers
+                                            let p1=(pixels*(wIdx+1))/invWorkers
+                                            var localCMY=[Double](repeating:0,count:3)
+                                            var localScratch=[Double](repeating:0,count:9)
+                                            do {
+                                                for p in p0..<p1 {
+                                                    if p & 4095 == 0 && Task.isCancelled {return}
+                                                    let k=p*3
+                                                    localCMY[0]=dPtr[k]
+                                                    localCMY[1]=dPtr[k+1]
+                                                    localCMY[2]=dPtr[k+2]
+                                                    try channelWriter(localCMY,ch,&localScratch)
+                                                    let s0=localScratch[ch]
+                                                    let s1=localScratch[3+ch]
+                                                    let s2=localScratch[6+ch]
+                                                    guard localScratch.count==9,
+                                                          s0.isFinite,s1.isFinite,s2.isFinite else {
+                                                        throw Failure.invalid("原版胶片当前通道三亚层密度无效")
+                                                    }
+                                                    if prepareFirstLayerDirect {
+                                                        let sourceD=s0+minCh
+                                                        let probability=min(1.0-1e-6,max(1e-6,sourceD/maxCh))
+                                                        let saturation=1.0-probability*uniformity*(1.0-1e-6)
+                                                        pPtr[p]=probability
+                                                        rPtr[p]=nCh/saturation
+                                                        lPtr[p*2]=s1
+                                                        lPtr[p*2+1]=s2
+                                                    } else {
+                                                        lPtr[p*3]=s0
+                                                        lPtr[p*3+1]=s1
+                                                        lPtr[p*3+2]=s2
+                                                    }
+                                                }
+                                            } catch {
+                                                ePtr[wIdx]=error.localizedDescription
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    if prepareFirstLayerDirect {
-                        // Sublayer zero is consumed first. Prepare its
-                        // exact sampler planes now; save only layers 1/2.
-                        let sourceD=layerScratch[ch]+minLayers[ch]
-                        let probability=min(1.0-1e-6,max(1e-6,sourceD/densityMax[ch]))
-                        let saturation=1.0-probability*uniformity*(1.0-1e-6)
-                        probabilities[p]=probability
-                        rates[p]=particleN[ch]/saturation
-                        layerInputs[p*2]=layerScratch[3+ch]
-                        layerInputs[p*2+1]=layerScratch[6+ch]
-                    } else {
-                        for sl in 0..<3 {
-                            layerInputs[p*3+sl]=layerScratch[sl*3+ch]
+                    try Task.checkCancellation()
+                    if let firstError=workerErrors.compactMap({$0}).first {
+                        throw Failure.invalid(firstError)
+                    }
+                } else {
+                    for p in 0..<pixels {
+                        let k=p*3
+                        for c in 0..<3 {inputCMY[c]=densityCMY[k+c]}
+                        if p & 4095 == 0 {try Task.checkCancellation()}
+                        if let channelWriter=measured.channelSublayersInto {
+                            try channelWriter(inputCMY,ch,&layerScratch)
+                            guard layerScratch.count==9,
+                                  layerScratch[ch].isFinite,
+                                  layerScratch[3+ch].isFinite,
+                                  layerScratch[6+ch].isFinite else {
+                                throw Failure.invalid("原版胶片当前通道三亚层密度无效")
+                            }
+                        } else {
+                            if let sublayersInto=measured.sublayersInto {
+                                try sublayersInto(inputCMY,&layerScratch)
+                            } else {
+                                layerScratch=try measured.sublayers(inputCMY)
+                            }
+                            guard layerScratch.count==9,
+                                  layerScratch.allSatisfy({$0.isFinite}) else {
+                                throw Failure.invalid("原版胶片三亚层密度未完整计算")
+                            }
+                        }
+                        if prepareFirstLayerDirect {
+                            // Sublayer zero is consumed first. Prepare its
+                            // exact sampler planes now; save only layers 1/2.
+                            let sourceD=layerScratch[ch]+minLayers[ch]
+                            let probability=min(1.0-1e-6,max(1e-6,sourceD/densityMax[ch]))
+                            let saturation=1.0-probability*uniformity*(1.0-1e-6)
+                            probabilities[p]=probability
+                            rates[p]=particleN[ch]/saturation
+                            layerInputs[p*2]=layerScratch[3+ch]
+                            layerInputs[p*2+1]=layerScratch[6+ch]
+                        } else {
+                            for sl in 0..<3 {
+                                layerInputs[p*3+sl]=layerScratch[sl*3+ch]
+                            }
                         }
                     }
                 }
@@ -399,6 +464,58 @@ enum OriginalSourcePhysicalGrain {
                             let count=Int64(bitPattern:rates[p].bitPattern)
                             let saturation=1.0-probabilities[p]*uniformity*(1.0-1e-6)
                             out[p*3+ch]+=Double(count)*od*saturation
+                        }
+                    }
+                    continue
+                }
+                if !retainAllSublayers && settings.useFastStats, let multiworker {
+                    // Reuse one caller-owned Int64 count plane across all nine
+                    // parallel sublayers; avoids 9× per-sublayer Int64 churn.
+                    phaseMemoryObserver?("grain_\(ch)_\(sl)_poisson_begin")
+                    try multiworker.particleLayerInto(
+                        rates:rates,probabilities:probabilities,counts:&serialCounts
+                    )
+                    phaseMemoryObserver?("grain_\(ch)_\(sl)_binomial_done")
+                    let sigma=settings.dyeCloudBlurUM*sqrt(od)
+                    if sigma>0 {
+                        serialCounts.withUnsafeBufferPointer { cBuf in
+                            probabilities.withUnsafeBufferPointer { pBuf in
+                                cloud.withUnsafeMutableBufferPointer { clBuf in
+                                    let cPtr=cBuf.baseAddress!
+                                    let pPtr=pBuf.baseAddress!
+                                    let clPtr=clBuf.baseAddress!
+                                    let uScale=uniformity*(1.0-1e-6)
+                                    for p in 0..<pixels {
+                                        let saturation=1.0-pPtr[p]*uScale
+                                        clPtr[p]=Double(cPtr[p])*od*saturation
+                                    }
+                                }
+                            }
+                        }
+                        try SourceGrainScalarGaussian.blurInPlace(
+                            &cloud,width:width,height:height,sigma:sigma,
+                            intermediate:&rates
+                        )
+                        cloud.withUnsafeBufferPointer { source in
+                            out.withUnsafeMutableBufferPointer { target in
+                                let src=source.baseAddress!,dst=target.baseAddress!+ch
+                                for p in 0..<pixels {dst[p*3]+=src[p]}
+                            }
+                        }
+                    } else {
+                        serialCounts.withUnsafeBufferPointer { cBuf in
+                            probabilities.withUnsafeBufferPointer { pBuf in
+                                out.withUnsafeMutableBufferPointer { target in
+                                    let cPtr=cBuf.baseAddress!
+                                    let pPtr=pBuf.baseAddress!
+                                    let dst=target.baseAddress!+ch
+                                    let uScale=uniformity*(1.0-1e-6)
+                                    for p in 0..<pixels {
+                                        let saturation=1.0-pPtr[p]*uScale
+                                        dst[p*3]+=Double(cPtr[p])*od*saturation
+                                    }
+                                }
+                            }
                         }
                     }
                     continue

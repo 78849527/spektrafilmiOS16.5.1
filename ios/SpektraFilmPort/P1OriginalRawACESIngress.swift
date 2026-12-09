@@ -338,7 +338,18 @@ enum P1OriginalRawACESIngress {
             "disposition":disposition,"packedBytes":String(source.packedRGB16.count)])
     }
 
-    private static func recordOpticalOptions(_ p:OriginalSourcePhysicalImage.Parameters,cropped:Bool) {
+    private static func recordOpticalOptions(
+        _ p:OriginalSourcePhysicalImage.Parameters,cropped:Bool,
+        whiteBalance:WhiteBalance = .asShot
+    ) {
+        let wbSummary:String
+        switch whiteBalance {
+        case .asShot: wbSummary="as_shot"
+        case .daylight: wbSummary="daylight"
+        case .tungsten: wbSummary="tungsten"
+        case .custom(let temp, let tint):
+            wbSummary=String(format:"custom:%.0fK,tint:%.3f",temp,tint ?? 1.0)
+        }
         OPTDeviceFeedback.mark("optical_options",[
             "cameraEV":String(p.cameraEV),"paperEV":String(p.paperEV),
             "cropped":String(cropped),"grain":String(p.sourceGrain.active),
@@ -353,7 +364,8 @@ enum P1OriginalRawACESIngress {
             "sourceOutputGamut":String(p.sourceOutputGamut != nil),
             "outputCCTF":String(p.sourceOutputCCTFEncoding),
             "dir":String(p.sourceDIR?.active ?? p.sourceCouplersActive),
-            "cameraRawMethod":p.cameraRawMethod.rawValue
+            "cameraRawMethod":p.cameraRawMethod.rawValue,
+            "rawWhiteBalance":wbSummary
         ])
     }
 
@@ -496,17 +508,18 @@ enum P1OriginalRawACESIngress {
         OPTDeviceFeedback.mark("full_optical_admission",["width":String(w),"height":String(h),
             "film":selected.filmID,"paper":selected.paperID,"group":plan.mode.raw800Group ?? "",
             "pixelUM":String(selected.cameraOptics.filmFormatMM*1000/Double(max(w,h)))])
-        recordOpticalOptions(selected,cropped:crop != nil)
+        recordOpticalOptions(selected,cropped:crop != nil,whiteBalance:whiteBalance)
         recordSerialGrainLifetime(selected,width:w,height:h,cacheAdmitted:false)
         let preEnvelope=OriginalSourcePhysicalImage.memoryEnvelope(width:w,height:h,parameters:selected)
         let preCompact=preEnvelope.compactSequentialFFT
         let preHasFFT=preEnvelope.cameraDiffusion != nil || preEnvelope.paperDiffusion != nil
+        let preCompactWorkers=min(4,max(2,ProcessInfo.processInfo.activeProcessorCount))
         try OriginalSourcePhysicalImage.developInPlace(&frame,parameters:selected,
             phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
-            diffusionFFTWorkers:preCompact && preHasFFT ? 2 : 1,
+            diffusionFFTWorkers:preCompact && preHasFFT ? preCompactWorkers : 1,
             reuseIdenticalDiffusionKernelRows:preCompact && preHasFFT,
-            postDiffusionScanWorkers:preCompact && preEnvelope.paperDiffusion != nil ? 2 : 1,
-            compactPixelWorkers:preCompact ? 2 : 1,
+            postDiffusionScanWorkers:preCompact && preEnvelope.paperDiffusion != nil ? preCompactWorkers : 1,
+            compactPixelWorkers:preCompact ? preCompactWorkers : 1,
             useRealFFT2D:true)
         try Task.checkCancellation()
         OPTDeviceFeedback.mark("optics_done")
@@ -548,7 +561,7 @@ enum P1OriginalRawACESIngress {
         let working=try selectedSource(decoded,crop:crop)
         OPTDeviceFeedback.mark("full_optical_admission",["width":String(working.width),
             "height":String(working.height),"film":selected.filmID,"paper":selected.paperID])
-        recordOpticalOptions(selected,cropped:crop != nil)
+        recordOpticalOptions(selected,cropped:crop != nil,whiteBalance:whiteBalance)
         let envelope=OriginalSourcePhysicalImage.memoryEnvelope(
             width:working.width,height:working.height,parameters:selected)
         let opticalPlan=try Build91PhysicalMemory.plan(
@@ -689,18 +702,19 @@ enum P1OriginalRawACESIngress {
             "requiredHotHit":String(requireHotHit)])
         recordSerialGrainLifetime(selected,width:working.width,height:working.height,
                                   cacheAdmitted:reuseAllowed)
-        // Build164: enable bit-exact 2-worker Real-2D FFT, 2-worker post-diffusion
-        // scan, and 2-worker deterministic H-D/print across all cold compact RAW exports.
+        // Build164+: enable bit-exact up-to-4-worker Real-2D FFT, post-diffusion
+        // scan, and deterministic H-D/print across all cold compact RAW exports.
         let useCompactParallel = !retainDecodedSource && !reuseAllowed && envelope.compactSequentialFFT
+        let compactWorkers = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount))
         let useVerifiedFFT = useCompactParallel && (opticalPlan.cameraFFT != nil || opticalPlan.paperFFT != nil)
         let useVerifiedScan = useCompactParallel && opticalPlan.paperFFT != nil
         OPTDeviceFeedback.mark("production_fft_policy",[
-            "workers":useVerifiedFFT ? "2" : "1",
+            "workers":useVerifiedFFT ? String(compactWorkers) : "1",
             "reuseIdenticalRows":String(useVerifiedFFT),
-            "postDiffusionScanWorkers":useVerifiedScan ? "2" : "1",
-            "compactPixelWorkers":useCompactParallel ? "2" : "1",
+            "postDiffusionScanWorkers":useVerifiedScan ? String(compactWorkers) : "1",
+            "compactPixelWorkers":useCompactParallel ? String(compactWorkers) : "1",
             "useRealFFT2D":"true",
-            "scope":useCompactParallel ? "compact_cold_two_worker_real_fft_and_hd" : "serial_reference"])
+            "scope":useCompactParallel ? "compact_cold_multi_worker_real_fft_and_hd" : "serial_reference"])
         try OriginalSourcePhysicalImage.developInPlace(
             &frame, parameters: selected,
             phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
@@ -708,10 +722,10 @@ enum P1OriginalRawACESIngress {
             filmDensityReuseLease:reuseAllowed ? densityLease : nil,
             allowSeededGrainDensityReuse:allowSeededFull,
             requireExistingFilmDensity:reuseAllowed && requireHotHit,
-            diffusionFFTWorkers:useVerifiedFFT ? 2 : 1,
+            diffusionFFTWorkers:useVerifiedFFT ? compactWorkers : 1,
             reuseIdenticalDiffusionKernelRows:useVerifiedFFT,
-            postDiffusionScanWorkers:useVerifiedScan ? 2 : 1,
-            compactPixelWorkers:useCompactParallel ? 2 : 1,
+            postDiffusionScanWorkers:useVerifiedScan ? compactWorkers : 1,
+            compactPixelWorkers:useCompactParallel ? compactWorkers : 1,
             useRealFFT2D:true
         )
         try Task.checkCancellation()

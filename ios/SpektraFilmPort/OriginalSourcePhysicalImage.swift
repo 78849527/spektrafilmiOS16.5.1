@@ -1153,7 +1153,8 @@ enum OriginalSourcePhysicalImage {
             filmDensityReuse != nil && !consumeExistingFilmDensity && paperDensityReuse==nil && envelope.compactSequentialFFT
         let compactOptics=(filmDensityReuse==nil || compactCache || consumeExistingFilmDensity) && envelope.compactSequentialFFT
         if diffusionFFTWorkers != 1 || reuseIdenticalDiffusionKernelRows {
-            guard diffusionFFTWorkers==1 || diffusionFFTWorkers==2,
+            let maxFFTWorkers = useRealFFT2D ? 4 : 2
+            guard (1...maxFFTWorkers).contains(diffusionFFTWorkers),
                   compactOptics,filmDensityReuse==nil,paperDensityReuse==nil,
                   stageDoubleObserver==nil else {
                 throw Failure.invalid("原尺寸 FFT 候选要求独立紧凑 Float64 光学路径")
@@ -1162,14 +1163,14 @@ enum OriginalSourcePhysicalImage {
         // Only the independent per-pixel paper H-D / scan after FFT.
         // Do not select the older global multi-worker memory envelope:
         // this reuses the existing RGB buffer and no auxiliary image.
-        guard postDiffusionScanWorkers==1 || (postDiffusionScanWorkers==2 &&
+        guard postDiffusionScanWorkers==1 || ((2...4).contains(postDiffusionScanWorkers) &&
               compactOptics && activePrintDiffusion && filmDensityReuse==nil &&
               paperDensityReuse==nil && stageDoubleObserver==nil) else {
             throw Failure.invalid("印相后扫描候选需要独立紧凑 Float64 印相扩散路径")
         }
         // Independent RGB spans reuse existing input/inhibitor storage.
         // No new full-frame intermediate, RNG or spatial convolution in workers.
-        guard compactPixelWorkers==1 || (compactPixelWorkers==2 &&
+        guard compactPixelWorkers==1 || ((2...4).contains(compactPixelWorkers) &&
               compactOptics && filmDensityReuse==nil &&
               paperDensityReuse==nil && stageDoubleObserver==nil &&
               parameters.deterministicPixelWorkers==1) else {
@@ -1408,20 +1409,35 @@ enum OriginalSourcePhysicalImage {
                 throw Failure.invalid("原版源测光 RGB 倍率溢出")
             }
             if rgbPreObserved == nil {
-                try frame.rgb.withUnsafeMutableBufferPointer { buf in
-                    let ptr = buf.baseAddress!
-                    for p in 0..<(w*h) {
-                        if p & 4095 == 0 { try Task.checkCancellation() }
-                        let k = p * 3
-                        let rgb = SIMD3<Double>(
-                            ptr[k] * autoScale,
-                            ptr[k + 1] * autoScale,
-                            ptr[k + 2] * autoScale
-                        )
-                        let photons = try engine.sourceCameraRawLanes(
-                            rgb, cameraEV: parameters.cameraEV, preparedCameraScale: cameraEVScale
-                        )
-                        ptr[k] = photons[0]; ptr[k + 1] = photons[1]; ptr[k + 2] = photons[2]
+                if parallelCamera {
+                    var noAux = [Double]()
+                    try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &noAux,
+                        workers: hdWorkers) { _, sample in
+                            let rgb = SIMD3<Double>(
+                                sample[0] * autoScale,
+                                sample[1] * autoScale,
+                                sample[2] * autoScale
+                            )
+                            return (try engine.sourceCameraRawLanes(
+                                rgb, cameraEV: parameters.cameraEV, preparedCameraScale: cameraEVScale
+                            ), nil)
+                        }
+                } else {
+                    try frame.rgb.withUnsafeMutableBufferPointer { buf in
+                        let ptr = buf.baseAddress!
+                        for p in 0..<(w*h) {
+                            if p & 4095 == 0 { try Task.checkCancellation() }
+                            let k = p * 3
+                            let rgb = SIMD3<Double>(
+                                ptr[k] * autoScale,
+                                ptr[k + 1] * autoScale,
+                                ptr[k + 2] * autoScale
+                            )
+                            let photons = try engine.sourceCameraRawLanes(
+                                rgb, cameraEV: parameters.cameraEV, preparedCameraScale: cameraEVScale
+                            )
+                            ptr[k] = photons[0]; ptr[k + 1] = photons[1]; ptr[k + 2] = photons[2]
+                        }
                     }
                 }
             } else {

@@ -77,6 +77,51 @@ final class OriginalSourceNumbaParallelWorkers {
     /// continuous worker-specific state across the complete nine layers.
     /// Each worker's temporary Poisson / Binomial fields are private; no
     /// worker may touch another worker's Array buffer.
+    /// Write one whole layer directly into caller-owned reusable storage,
+    /// keeping every worker on its exact disjoint pixel interval without
+    /// allocating per-worker or per-sublayer Int64 buffers.
+    func particleLayerInto(
+        rates:[Double],probabilities:[Double],counts:inout [Int64]
+    ) throws {
+        let count=rates.count
+        guard count>0,count==probabilities.count,
+              count<=16_000_000,
+              rates.allSatisfy({$0.isFinite && $0>=0}),
+              probabilities.allSatisfy({$0.isFinite && (0...1).contains($0)}) else {
+            throw Failure.invalid("多线程 Poisson→Binomial 输入形状/概率不合法")
+        }
+        if counts.count != count {
+            counts=[Int64](repeating:0,count:count)
+        }
+        rates.withUnsafeBufferPointer { rBuf in
+            probabilities.withUnsafeBufferPointer { pBuf in
+                counts.withUnsafeMutableBufferPointer { cBuf in
+                    let rPtr=rBuf.baseAddress!
+                    let pPtr=pBuf.baseAddress!
+                    let cPtr=cBuf.baseAddress!
+                    DispatchQueue.concurrentPerform(iterations:workerCount) { index in
+                        let worker=workers[index]
+                        worker.failure=nil
+                        let range=interval(index,count:count)
+                        if range.isEmpty {return}
+                        do {
+                            try worker.source.runOriginalTwoPhaseCountsIntoPointer(
+                                rates:rPtr,probabilities:pPtr,counts:cPtr,range:range
+                            )
+                        } catch {
+                            worker.failure=error.localizedDescription
+                        }
+                    }
+                }
+            }
+        }
+        for index in workers.indices {
+            if let failure=workers[index].failure {
+                throw Failure.invalid("Numba worker \(index) 粒子计算失败："+failure)
+            }
+        }
+    }
+
     func particleLayer(rates:[Double],probabilities:[Double]) throws ->[Int64] {
         let count=rates.count
         guard count>0,count==probabilities.count,
