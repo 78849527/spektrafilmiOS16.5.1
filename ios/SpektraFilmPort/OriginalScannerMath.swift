@@ -83,10 +83,10 @@ enum OriginalScannerMath {
         x <= 0.0031308 ? 12.92*x : 1.055*pow(x,1.0/2.4)-0.055
     }
 
-    // MARK: - Zero-allocation SIMD3&lt;Double&gt; lanes (bit-exact with [Double] paths)
+    // MARK: - Zero-allocation SIMD3<Double> lanes (bit-exact with [Double] paths)
 
     @inline(__always)
-    static func linearSRGBLanes(xyz: SIMD3&lt;Double&gt;, viewing: String) -> SIMD3&lt;Double&gt; {
+    static func linearSRGBLanes(xyz: SIMD3<Double>, viewing: String) -> SIMD3<Double> {
         guard let m = GeneratedScannerReference.transformsXYZToLinearSRGB[viewing],
               m.count == 9 else { return SIMD3<Double>(repeating: 0.0) }
         let r = ((0.0 + xyz[0] * m[0]) + xyz[1] * m[3]) + xyz[2] * m[6]
@@ -96,7 +96,7 @@ enum OriginalScannerMath {
     }
 
     @inline(__always)
-    static func compressACESRGCLanes(_ rgb: SIMD3&lt;Double&gt;) -> SIMD3&lt;Double&gt; {
+    static func compressACESRGCLanes(_ rgb: SIMD3<Double>) -> SIMD3<Double> {
         let achromatic = max(rgb[0], max(rgb[1], rgb[2]))
         if !achromatic.isFinite || achromatic <= 1e-12 { return rgb }
         @inline(__always)
@@ -117,7 +117,7 @@ enum OriginalScannerMath {
     static func correctBlackWhiteXYZLanes(
         _ xyz: SIMD3<Double>, yBlack: Double, yWhite: Double,
         encodedBlack: Double = 0.01, encodedWhite: Double = 0.98
-    ) -> SIMD3&lt;Double&gt; {
+    ) -> SIMD3<Double> {
         guard yBlack.isFinite, yWhite.isFinite,
               yWhite > yBlack + 1e-10 else { return xyz }
         let targetBlack = decodeSRGB(encodedBlack)
@@ -130,7 +130,12 @@ enum OriginalScannerMath {
     }
 
     @inline(__always)
-    static func sourceCCTFEncodingLanes(_ linear: SIMD3&lt;Double&gt;) -> SIMD3&lt;Double&gt; {
+    static func sourceCCTFEncoding(_ linear: SIMD3<Double>) -> SIMD3<Double> {
+        sourceCCTFEncodingLanes(linear)
+    }
+
+    @inline(__always)
+    static func sourceCCTFEncodingLanes(_ linear: SIMD3<Double>) -> SIMD3<Double> {
         let matrix = GeneratedScannerReference.sourceLinearIdentityRGBMatrix
         precondition(matrix.count == 9)
         let c0 = ((0.0 + linear[0] * matrix[0]) + linear[1] * matrix[3]) + linear[2] * matrix[6]

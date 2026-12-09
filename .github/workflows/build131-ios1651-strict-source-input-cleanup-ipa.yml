@@ -1,3 +1,4 @@
+# Build163 retry: restore Swift generic delimiters and preserve the B102 colour-matrix regression.
 # Build163 optimization batch: explicit [device-ipa:163] push packages the verified branch candidate.
 # Build163: exact forward FFT zero-row reuse, kernel row copies, SciPy two-phase buffer access.
 # Build142 Swift syntax retry: five type-inferred default enum assignments use consistent surrounding spaces; reset behavior unchanged.

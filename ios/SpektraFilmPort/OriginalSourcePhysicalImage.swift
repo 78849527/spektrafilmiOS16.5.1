@@ -80,7 +80,7 @@ enum OPTDeterministicPixels {
         }
     }
 
-    typealias LaneTransform = (Int, SIMD3&lt;Double&gt;) throws -> (rgb: SIMD3&lt;Double&gt;, auxiliary: SIMD3&lt;Double&gt;?)
+    typealias LaneTransform = (Int, SIMD3<Double>) throws -> (rgb: SIMD3<Double>, auxiliary: SIMD3<Double>?)
     private final class LaneWave: @unchecked Sendable {
         let rgb: UnsafeMutablePointer<Double>
         let aux: UnsafeMutablePointer<Double>?
@@ -1986,7 +1986,7 @@ enum OriginalSourcePhysicalImage {
                 let rPtr = rb.baseAddress!
                 for p in 0..<(w*h) {
                     let k = p * 3
-                    let encoded = OriginalScannerMath.sourceCCTFEncodingLanes(
+                    let encoded = OriginalScannerMath.sourceCCTFEncoding(
                         SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2])
                     )
                     rPtr[k] = encoded[0]; rPtr[k + 1] = encoded[1]; rPtr[k + 2] = encoded[2]

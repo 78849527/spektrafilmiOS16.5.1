@@ -1797,7 +1797,7 @@ struct SpectralPhysics {
     @inline(__always)
     func scanSourcePaperDensityLanes(
         _ density: SIMD3<Double>, linear: Bool, xyz: Bool
-    ) throws -> SIMD3&lt;Double&gt; {
+    ) throws -> SIMD3<Double> {
         guard !isPositive, useOriginalPrintOptics, useOriginalScanner,
               density[0].isFinite, density[1].isFinite, density[2].isFinite else {
             throw PhysicsError.invalid("原版相纸密度扫描输入无效")
@@ -1817,7 +1817,7 @@ struct SpectralPhysics {
         _ resultDensity: SIMD3<Double>, substrate: Profile,
         sourceLinearOutput: Bool = false,
         sourceXYZOutput: Bool = false
-    ) -> SIMD3&lt;Double&gt; {
+    ) -> SIMD3<Double> {
         if useOriginalScanner {
             let sum = preparedScanSum.evaluateLanes(
                 resultDensity, clampDensity: false, scan: true)
@@ -2385,12 +2385,12 @@ struct SpectralPhysics {
     /// boundary changes. In source physical mode B/W reference and CAM16
     /// LUT are explicitly forbidden rather than silently approximated.
 
-    // MARK: - Zero-allocation SIMD3&lt;Double&gt; production hot-path methods (bit-exact)
+    // MARK: - Zero-allocation SIMD3<Double> production hot-path methods (bit-exact)
 
     @inline(__always)
     func sourceCameraRawLanes(
         _ encodedRGB: SIMD3<Double>, cameraEV: Double, preparedCameraScale: Double? = nil
-    ) throws -> SIMD3&lt;Double&gt; {
+    ) throws -> SIMD3<Double> {
         guard encodedRGB[0].isFinite, encodedRGB[1].isFinite, encodedRGB[2].isFinite,
               cameraEV.isFinite && abs(cameraEV) <= 4 else {
             throw PhysicsError.invalid("原版自动测光后的相机 RGB 或曝光无效")
@@ -2438,7 +2438,7 @@ struct SpectralPhysics {
     @inline(__always)
     func sourceSpatialInputFromCameraRawLanes(
         _ raw: SIMD3<Double>, filmingReferenceScale: Double = 1.0
-    ) throws -> (rawLog: SIMD3&lt;Double&gt;, initialDensity: SIMD3&lt;Double&gt;) {
+    ) throws -> (rawLog: SIMD3<Double>, initialDensity: SIMD3<Double>) {
         guard raw[0].isFinite, raw[1].isFinite, raw[2].isFinite else {
             throw PhysicsError.invalid("原版相机镜头后曝光数据无效")
         }
@@ -2469,7 +2469,7 @@ struct SpectralPhysics {
     func sourceSpatialInputLanes(
         _ encodedRGB: SIMD3<Double>, cameraEV: Double,
         preparedExposureMultiplier: Double? = nil
-    ) throws -> (rawLog: SIMD3&lt;Double&gt;, initialDensity: SIMD3&lt;Double&gt;) {
+    ) throws -> (rawLog: SIMD3<Double>, initialDensity: SIMD3<Double>) {
         guard encodedRGB[0].isFinite, encodedRGB[1].isFinite, encodedRGB[2].isFinite,
               cameraEV.isFinite && abs(cameraEV) <= 4 else {
             throw PhysicsError.invalid("源逐像素 Hanatos 输入或曝光无效")
@@ -2511,7 +2511,7 @@ struct SpectralPhysics {
     }
 
     @inline(__always)
-    func sourceSpatialDevelopInitialLogLanes(_ logRaw: SIMD3&lt;Double&gt;) throws -> SIMD3&lt;Double&gt; {
+    func sourceSpatialDevelopInitialLogLanes(_ logRaw: SIMD3<Double>) throws -> SIMD3<Double> {
         guard logRaw[0].isFinite, logRaw[1].isFinite, logRaw[2].isFinite else {
             throw PhysicsError.invalid("原版非 DIR H-D 曝光无效")
         }
@@ -2525,7 +2525,7 @@ struct SpectralPhysics {
     }
 
     @inline(__always)
-    func sourceSpatialDevelopCorrectedLogLanes(_ logRaw: SIMD3&lt;Double&gt;) throws -> SIMD3&lt;Double&gt; {
+    func sourceSpatialDevelopCorrectedLogLanes(_ logRaw: SIMD3<Double>) throws -> SIMD3<Double> {
         guard logRaw[0].isFinite, logRaw[1].isFinite, logRaw[2].isFinite,
               film.dirCorrectedCurves.count == 768 else {
             throw PhysicsError.invalid("原版校正前 H-D 曲线或 DIR 曝光缺失")
@@ -2543,7 +2543,7 @@ struct SpectralPhysics {
     func sourceSpatialPrintPhotonLanes(
         filmDensity: SIMD3<Double>, paperEV: Double,
         prepared: PreparedPrintPhotonConstants? = nil
-    ) throws -> SIMD3&lt;Double&gt; {
+    ) throws -> SIMD3<Double> {
         guard !isPositive, useOriginalPrintOptics,
               filmDensity[0].isFinite, filmDensity[1].isFinite, filmDensity[2].isFinite,
               paperEV.isFinite, abs(paperEV) <= 4,
@@ -2570,7 +2570,7 @@ struct SpectralPhysics {
     func sourceSpatialScanPrintedPhotonLanes(
         _ photon: SIMD3<Double>, sourceLinearOutput: Bool = false,
         sourceXYZOutput: Bool = false
-    ) throws -> SIMD3&lt;Double&gt; {
+    ) throws -> SIMD3<Double> {
         guard !isPositive, useOriginalPrintOptics,
               let sourcePaperHDCurve,
               photon[0].isFinite, photon[1].isFinite, photon[2].isFinite else {

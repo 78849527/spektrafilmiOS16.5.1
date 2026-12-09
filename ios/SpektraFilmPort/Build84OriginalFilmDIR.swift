@@ -258,7 +258,7 @@ enum Build84OriginalFilmDIR {
     static func inhibitorsLanes(
         density: SIMD3<Double>, maximum: [Double], matrix: [Double],
         positive: Bool, highExposureShift: Double = 0
-    ) throws -> SIMD3&lt;Double&gt; {
+    ) throws -> SIMD3<Double> {
         guard density[0].isFinite, density[1].isFinite, density[2].isFinite,
               maximum.count == 3, matrix.count == 9,
               maximum[0].isFinite, maximum[1].isFinite, maximum[2].isFinite,
