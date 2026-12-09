@@ -376,6 +376,60 @@ enum P1OriginalRawACESIngress {
     /// Unlike the old flow, a caller receives the actual source-space pixel
     /// frame, and the existing original film/paper/scanner engine is reused.
     /// No new optical approximation, LUT substitution or mode fallback.
+    /// Explicit 8MP experiment, independent of preview and full-grid density.
+    static func developPreOptical800(
+        _ rawURL:URL,opticalSettings:OriginalSourcePhysicalImage.Parameters,
+        crop:Build141RAWPreCrop.Selection?,plan:SafeExportResolution.Plan
+    ) throws -> OriginalSourcePixelIO.Frame {
+        guard plan.mode.isRAWPreOptical800,plan.committedSourceBytes==0,
+              !plan.fullSourceProcessing else {
+            throw Failure.invalid("先缩后冲计划无效")
+        }
+        clearAllInputCaches(reason:"raw_800_preoptical")
+        try SafeExportResolution.validateBeforeRender(plan)
+        var selected=opticalSettings
+        selected.cameraInputColorSpace = .acesLinear
+        selected.enableFullOpticalDensityCache=false
+        try selected.validate()
+        let w=plan.dimensions.width,h=plan.dimensions.height
+        try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:selected)
+        var frame:OriginalSourcePixelIO.Frame=try autoreleasepool {
+            let decoded=try open(rawURL)
+            OPTDeviceFeedback.mark("decode_done",["width":String(decoded.width),"height":String(decoded.height)])
+            let working=try selectedSource(decoded,crop:crop)
+            guard working.width==plan.sourceWidth,working.height==plan.sourceHeight else {
+                throw Failure.invalid("RAW 先缩后冲实际裁切尺寸与确认计划不一致")
+            }
+            let bytes=UInt64(w)*UInt64(h)*24+16*1024*1024
+            if let available=SafeExportResolution.currentProcessHeadroom(),
+                bytes>(available/10)*8 {
+                throw Failure.invalid("RAW 先缩后冲缩图缓冲内存不足")
+            }
+            let start=ProcessInfo.processInfo.systemUptime
+            let result=try Build136RAWOutputResize.preOpticalPackedACES16(
+                width:working.width,height:working.height,packedRGB16:working.packedRGB16,
+                targetWidth:w,targetHeight:h,lanczos3:plan.mode == .rawPreOptical800Lanczos3)
+            OPTDeviceFeedback.mark("raw_800_resize",["group":plan.mode.raw800Group ?? "",
+                "seconds":String(ProcessInfo.processInfo.systemUptime-start),
+                "algorithm":plan.mode == .rawPreOptical800Lanczos3 ? "lanczos3" : "area",
+                "inputWidth":String(working.width),"inputHeight":String(working.height),
+                "outputWidth":String(w),"outputHeight":String(h)])
+            return OriginalSourcePixelIO.Frame(width:w,height:h,rgb:result.rgb)
+        }
+        // Packed source and crop have left scope. The original optical
+        // engine computes pixel pitch from actual frame geometry.
+        OPTDeviceFeedback.mark("full_optical_admission",["width":String(w),"height":String(h),
+            "film":selected.filmID,"paper":selected.paperID,"group":plan.mode.raw800Group ?? "",
+            "pixelUM":String(selected.cameraOptics.filmFormatMM*1000/Double(max(w,h)))])
+        recordOpticalOptions(selected,cropped:crop != nil)
+        recordSerialGrainLifetime(selected,width:w,height:h,cacheAdmitted:false)
+        try OriginalSourcePhysicalImage.developInPlace(&frame,parameters:selected,
+            phaseMemoryObserver:{OPTDeviceFeedback.mark($0)})
+        try Task.checkCancellation()
+        OPTDeviceFeedback.mark("optics_done")
+        return frame
+    }
+
     static func developSourceCandidate(
         _ rawURL: URL, opticalSettings: OriginalSourcePhysicalImage.Parameters,
         crop:Build141RAWPreCrop.Selection? = nil,

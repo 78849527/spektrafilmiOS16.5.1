@@ -60,6 +60,32 @@ struct Build136RAWOutputResizeValidation {
             width:2,height:2,rgb:[Double](repeating:0.5,count:12),
             targetWidth:2,targetHeight:2)
         precondition(original.rgb.count==12)
+        let a=try SafeExportResolution.plan(width:4032,height:3024,physicalMemory:8_000_000_000,
+            processAvailableMemory:5_000_000_000,mode:.megapixels(800),fullSourceProcessing:true)
+        for mode:ExportResolutionMode in [.rawPreOptical800Area,.rawPreOptical800Lanczos3] {
+            let plan=try SafeExportResolution.plan(width:4032,height:3024,physicalMemory:8_000_000_000,
+                processAvailableMemory:5_000_000_000,mode:mode)
+            precondition(plan.dimensions==a.dimensions && !plan.fullSourceProcessing && plan.committedSourceBytes==0)
+            let small=try SafeExportResolution.plan(width:100,height:100,physicalMemory:8_000_000_000,
+                processAvailableMemory:5_000_000_000,mode:mode)
+            precondition(!small.dimensions.reduced)
+        }
+        let samples=(0..<48).map{UInt16(($0*4567)%65536)}
+        var packed=Data()
+        for v in samples {packed.append(UInt8(v&255));packed.append(UInt8(v>>8))}
+        let doubles=samples.map{Double(Float($0)/Float(65535))}
+        let area=try Build136RAWOutputResize.preOpticalPackedACES16(width:4,height:4,packedRGB16:packed,
+            targetWidth:2,targetHeight:2,lanczos3:false)
+        let reference=try Build136RAWOutputResize.resample(width:4,height:4,rgb:doubles,targetWidth:2,targetHeight:2)
+        precondition(area.rgb==reference.rgb)
+        let identity=try Build136RAWOutputResize.preOpticalPackedACES16(width:4,height:4,packedRGB16:packed,
+            targetWidth:4,targetHeight:4,lanczos3:true)
+        precondition(identity.rgb==doubles)
+        let flat=Data(repeating:255,count:4*4*6)
+        let lanczos=try Build136RAWOutputResize.preOpticalPackedACES16(width:4,height:4,packedRGB16:flat,
+            targetWidth:2,targetHeight:2,lanczos3:true)
+        precondition(lanczos.rgb.allSatisfy{abs($0-1)<1e-12})
+        print("PASS RAW 800 A/B/C same geometry, packed area exact, Lanczos DC and identity")
         print("PASS Build136 720/800/900/1000/1200 fixed sizes, full RAW source memory estimate, low memory refusal, signed HDR Float64 output-only area resize")
     }
 }

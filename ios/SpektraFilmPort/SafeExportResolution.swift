@@ -9,12 +9,26 @@ enum ExportResolutionMode: Equatable {
     case safe      // adaptive up to 12MP, live headroom enforced
     case economy   // adaptive 30% of live memory, up to 7.2MP
     case megapixels(Int) // explicit cap in units of 10,000 pixels
+    case rawPreOptical800Area
+    case rawPreOptical800Lanczos3
+
+    var isRAWPreOptical800: Bool {
+        self == .rawPreOptical800Area || self == .rawPreOptical800Lanczos3
+    }
+    var raw800Group: String? {
+        switch self {
+        case .megapixels(800): return "A"
+        case .rawPreOptical800Area: return "B"
+        case .rawPreOptical800Lanczos3: return "C"
+        default: return nil
+        }
+    }
 
     static let presetWanPixels = [720, 800, 900, 1000, 1200]
 
     var permitsRAWFullOpticalExport: Bool {
         switch self {
-        case .original, .megapixels: return true
+        case .original, .megapixels, .rawPreOptical800Area, .rawPreOptical800Lanczos3: return true
         case .safe, .economy: return false
         }
     }
@@ -25,6 +39,8 @@ enum ExportResolutionMode: Equatable {
         case .safe: return "智能安全分辨率"
         case .economy: return "省内存分辨率"
         case .megapixels(let count): return "\(count) 万像素"
+        case .rawPreOptical800Area: return "800 万·先缩后冲（面积加权）"
+        case .rawPreOptical800Lanczos3: return "800 万·先缩后冲（Lanczos3）"
         }
     }
 }
@@ -84,6 +100,7 @@ enum SafeExportResolution {
             当前 App 可分配余量：\(headroom)
             \(fullSourceProcessing ? "RAW 光学冲印仍在原尺寸完成，导出缩图不节省冲印内存。" : "")
             \(committedSourceBytes>0 ? "精确胶片密度缓存已验证；导出一次性消费，预计新增分配 \((estimatedPeakBytes-committedSourceBytes)/1_000_000) MB。" : "")
+            \(mode.isRAWPreOptical800 ? "实验：线性 RAW 裁切后先缩至确认尺寸，再运行完整精细光学链；与全尺寸成品不保证等价。" : "")
             JPEG 质量 98%。估算不是内存保证；失败不自动降档。
             """
         }
@@ -124,6 +141,9 @@ enum SafeExportResolution {
             throw Failure.invalid("输出分辨率：原图尺寸或设备内存数据无效")
         }
         let sourcePixels = UInt64(width) * UInt64(height)
+        guard !mode.isRAWPreOptical800 || (!fullSourceProcessing && committedSourceBytes==0) else {
+            throw Failure.invalid("先缩后冲不得复用全尺寸密度或全尺寸冲印计划")
+        }
         guard committedSourceBytes==0 || (fullSourceProcessing &&
             mode.permitsRAWFullOpticalExport && committedSourceBytes==sourcePixels*24 &&
             estimatedBytesPerPixel>=24) else {
@@ -141,7 +161,7 @@ enum SafeExportResolution {
         case .original: percentage = originalBudgetPercent
         case .safe: percentage = intelligentBudgetPercent
         case .economy: percentage = economyBudgetPercent
-        case .megapixels: percentage = originalBudgetPercent
+        case .megapixels, .rawPreOptical800Area, .rawPreOptical800Lanczos3: percentage = originalBudgetPercent
         }
         let allowance: UInt64
         switch mode {
@@ -150,7 +170,7 @@ enum SafeExportResolution {
         case .safe:
             // Explicit 12MP geometry and 90% live headroom; no fixed MB cap.
             allowance = (budget / 100) * percentage
-        case .economy, .megapixels:
+        case .economy, .megapixels, .rawPreOptical800Area, .rawPreOptical800Lanczos3:
             allowance = (budget / 100) * percentage
         }
         let targetPixels: UInt64
@@ -160,6 +180,8 @@ enum SafeExportResolution {
         case .megapixels(let count):
             // Fixed cap: never auto-reduce further when memory is low.
             targetPixels = min(sourcePixels, UInt64(count) * 10_000)
+        case .rawPreOptical800Area, .rawPreOptical800Lanczos3:
+            targetPixels = min(sourcePixels, 8_000_000)
         case .safe, .economy:
             guard budget > 0 && allowance >= estimatedBytesPerPixel else {
                 throw Failure.invalid(
@@ -262,7 +284,7 @@ enum SafeExportResolution {
             case .original: fraction = originalBudgetPercent
             case .safe: fraction = intelligentBudgetPercent
             case .economy: fraction = economyBudgetPercent
-            case .megapixels: fraction = originalBudgetPercent
+            case .megapixels, .rawPreOptical800Area, .rawPreOptical800Lanczos3: fraction = originalBudgetPercent
             }
             guard current > 0,
                   remainingPeak <= (current / 100) * fraction else {

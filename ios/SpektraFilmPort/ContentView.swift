@@ -3155,6 +3155,37 @@ final class PhotoEditorModel: ObservableObject {
                 "当前胶片/相纸仍在模拟或已失败；禁止使用旧 LUT 导出"
             )
         }
+        if resolution.isRAWPreOptical800 {
+            guard !tiff16,rawOriginalSourceActive,sourcePixelIOEnabled,
+                  sourcePhysicalDirectEnabled,capturedRAWURL != nil else {
+                throw ImageProcessingError.invalid("先缩后冲仅支持 RAW 精细 JPEG")
+            }
+            let settings=try sourcePhysicalParameters()
+            guard !settings.sourceGrain.active || !settings.sourceGrain.useUnseededParallel else {
+                throw ImageProcessingError.invalid("800 万对照请关闭无种子并行颗粒，使用固定种子")
+            }
+            P1OriginalRawACESIngress.clearAllInputCaches(reason:"raw_800_preflight")
+            let geometry=try SafeExportResolution.capture(width:opticalWidth,height:opticalHeight,mode:resolution)
+            let w=geometry.dimensions.width,h=geometry.dimensions.height
+            let envelope=OriginalSourcePhysicalImage.memoryEnvelope(width:w,height:h,parameters:settings)
+            let optical=try Build91PhysicalMemory.plan(width:w,height:h,
+                baseBytesPerPixel:OriginalSourcePhysicalImage.estimatedPeakBytesPerPixel,
+                additionalBytesPerPixel:envelope.additionalBytesPerPixel,
+                physicalMemory:ProcessInfo.processInfo.physicalMemory,
+                camera:envelope.cameraDiffusion,paper:envelope.paperDiffusion,
+                compactSequentialFFT:envelope.compactSequentialFFT)
+            let n=geometry.dimensions.pixels
+            let packedBytes=UInt64(inputCrop?.sourceWidth ?? opticalWidth) *
+                UInt64(inputCrop?.sourceHeight ?? opticalHeight)*6 +
+                (inputCrop == nil ? 0 : UInt64(opticalWidth)*UInt64(opticalHeight)*6)
+            let resizePeak=packedBytes+n*24+16*1024*1024
+            let peak=max(optical.estimatedPeakBytes,max(resizePeak,n*48))
+            let plan=try SafeExportResolution.capture(width:opticalWidth,height:opticalHeight,
+                mode:resolution,estimatedBytesPerPixel:(peak+n-1)/n)
+            try SafeExportResolution.validateBeforeRender(plan)
+            try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:settings)
+            return plan
+        }
         if tiff16 && sourcePixelIOEnabled &&
             !sourcePhysicalDirectEnabled {
             throw ImageProcessingError.invalid(
@@ -3359,10 +3390,25 @@ final class PhotoEditorModel: ObservableObject {
                     try P1OriginalRawACESIngress.withExclusiveRAWWork(operation:"jpeg_export") {
                       try autoreleasepool { () throws -> URL in
                         try P1OriginalRawACESIngress.validateConfirmedExportPlan(plan,rawURL:rawURL,opticalSettings:optical,crop:crop)
+                        if let group=resolution.raw800Group {
+                            OPTDeviceFeedback.mark("raw_800_group",["group":group,
+                                "option":resolution.title,"outputWidth":String(plan.dimensions.width),
+                                "outputHeight":String(plan.dimensions.height),
+                                "committedDensityBytes":String(plan.committedSourceBytes)])
+                        }
+                        if resolution.isRAWPreOptical800 {
+                            let result=try P1OriginalRawACESIngress.developPreOptical800(
+                                rawURL,opticalSettings:optical,crop:crop,plan:plan)
+                            return try Build90NativeOutputWriter.write(
+                                width:result.width,height:result.height,rgb:result.rgb,
+                                options:.init(format:.jpeg,bitDepth:8,outputSpace:"sRGB",
+                                    cctfEncoded:optical.sourceOutputCCTFEncoding))
+                        }
                         var result=try P1OriginalRawACESIngress.developSourceCandidate(
                             rawURL,opticalSettings:optical,crop:crop,
                             consumeConfirmedDensity:plan.committedSourceBytes>0
                         )
+                        let resizeStart=ProcessInfo.processInfo.systemUptime
                         // Full source RAW optics are finished before
                         // user-requested output-only Double downsampling.
                         let output=try Build136RAWOutputResize.resample(
@@ -3370,6 +3416,12 @@ final class PhotoEditorModel: ObservableObject {
                             targetWidth:plan.dimensions.width,
                             targetHeight:plan.dimensions.height
                         )
+                        if resolution == .megapixels(800) {
+                            OPTDeviceFeedback.mark("raw_800_resize",["group":"A","algorithm":"area_after_optics",
+                                "seconds":String(ProcessInfo.processInfo.systemUptime-resizeStart),
+                                "inputWidth":String(result.width),"inputHeight":String(result.height),
+                                "outputWidth":String(output.width),"outputHeight":String(output.height)])
+                        }
                         // The source Float64 frame is no longer needed after
                         // output-only resampling. Release its RGB storage
                         // before native packing and exact ICC verification.
@@ -3385,6 +3437,10 @@ final class PhotoEditorModel: ObservableObject {
                       }
                     }
                 }.value
+                if resolution.isRAWPreOptical800 {
+                    status="\(resolution.title) → \(plan.dimensions.width)×\(plan.dimensions.height) JPEG；实验未认证"
+                    return url
+                }
                 status=(crop != nil
                     ? "RAW ACES16 先裁切 → Float64 全裁切区冲印 → "
                     : "RAW ACES16 全图 → Float64 冲印 → ") +
@@ -3474,6 +3530,9 @@ final class PhotoEditorModel: ObservableObject {
             throw ImageProcessingError.invalid("胶片/相纸尚未匹配当前选项，无法导出旧效果")
         }
         try requireConfiguredGrain()
+        guard !resolution.isRAWPreOptical800 else {
+            throw ImageProcessingError.invalid("先缩后冲实验仅支持 RAW JPEG")
+        }
         if sourcePixelIOEnabled {
             guard sourcePhysicalDirectEnabled else {
                 throw ImageProcessingError.invalid(
@@ -4938,6 +4997,8 @@ struct ContentView: View {
             : (saveToPhotos
                 ? "正在制作\(mode) JPEG 并写入系统相册…"
                 : "正在制作\(mode) JPEG…")
+        let raw800Group = model.rawOriginalSourceActive && !tiff16 ? resolution.raw800Group : nil
+        let exportStarted=ProcessInfo.processInfo.systemUptime
         Task { @MainActor in
             defer { model.busy = false }
             do {
@@ -4965,6 +5026,14 @@ struct ContentView: View {
                         temporarySharedExport=Build98ExportTemporaryFiles.isOwnedExport(file)
                             ? file : nil
                         activeSheet = .share(file)
+                    }
+                    if let group=raw800Group {
+                        OPTDeviceFeedback.recordStandalone(operation:"raw_800_export",stage:"save_total",details:[
+                            "group":group,"option":resolution.title,
+                            "destination":saveToPhotos ? "photos" : "file_ready",
+                            "seconds":String(ProcessInfo.processInfo.systemUptime-exportStarted),
+                            "outputWidth":String(confirmedPlan.dimensions.width),
+                            "outputHeight":String(confirmedPlan.dimensions.height)])
                     }
                 }
             } catch {

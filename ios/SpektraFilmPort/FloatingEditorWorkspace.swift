@@ -1080,6 +1080,10 @@ struct FloatingEditorWorkspace: View {
                         onSaveToPhotos(.megapixels(count))
                     }
                 }
+                if model.rawOriginalSourceActive && model.sourcePhysicalDirectEnabled {
+                    Button(ExportResolutionMode.rawPreOptical800Area.title) { onSaveToPhotos(.rawPreOptical800Area) }
+                    Button(ExportResolutionMode.rawPreOptical800Lanczos3.title) { onSaveToPhotos(.rawPreOptical800Lanczos3) }
+                }
             } label: {
                 Image(systemName: "square.and.arrow.down")
                     .frame(width: 33, height: 40)
@@ -1103,6 +1107,10 @@ struct FloatingEditorWorkspace: View {
                     Button("JPEG · \(count) 万像素") {
                         onExport(.megapixels(count))
                     }
+                }
+                if model.rawOriginalSourceActive && model.sourcePhysicalDirectEnabled {
+                    Button(ExportResolutionMode.rawPreOptical800Area.title) { onExport(.rawPreOptical800Area) }
+                    Button(ExportResolutionMode.rawPreOptical800Lanczos3.title) { onExport(.rawPreOptical800Lanczos3) }
                 }
                 Divider()
                 Button("TIFF 16-bit · 原始分辨率（需内存预检）") {
