@@ -311,6 +311,9 @@ final class PhotoEditorModel: ObservableObject {
     // Reflect the INPUT file independently from the currently selected
     // processing mode; a recipe must be applicable from fast mode too.
     private func currentRecipeInputContract() -> String? {
+        if rawOriginalSourceActive && capturedRAWURL != nil {
+            return "rawACES2065"
+        }
         guard let p=photoInputProfile else {return nil}
         if p.floatingComponents && p.color == .extendedSRGB {
             if p.decodedDepth==32 {return "float32ExtendedSRGB"}
@@ -674,33 +677,50 @@ final class PhotoEditorModel: ObservableObject {
             )
         }
         if pixel {
-            // Check the exact captured input precision, not merely
-            // transport admission. Old Build126 recipes were STRICT 8-bit.
-            let expected=recipe.inputContract ?? "uint8SRGB"
-            guard let p=photoInputProfile,
-                  originalPhotoData != nil,!rawFastModeActive,p.directCompatible else {
-                throw ImageProcessingError.invalid(
-                    "配方要求 " + expected +
-                    "；当前 RAW／照片没有已认证的可直连像素副本。" +
-                    "本次已放弃，原设置和预览不变。"
-                )
-            }
-            let actual=currentRecipeInputContract()
-            guard actual==expected else {
-                throw ImageProcessingError.invalid(
-                    "配方输入位深不兼容：要求 " + expected +
-                    "，当前 " + (actual ?? p.summary) +
-                    "。8-bit 绝不假装 Float32，Float32 也不暗降为 8-bit；" +
-                    "本次拒绝应用，原设置和预览不变。"
-                )
-            }
-            if expected=="uint8SRGB" {
-                guard p.declaredDepth==8,p.decodedDepth==8,
-                      p.color == .sRGB,!p.hasAlphaChannel,
-                      !p.floatingComponents else {
+            if rawOriginalSourceActive && capturedRAWURL != nil {
+                // Direct Bayer RAW -> LibRaw Float64 ACES2065-1 route:
+                // accept recipes saved under rawACES2065, plus physical recipes
+                // previously saved on direct RAW when inputContract was nil.
+                guard physical else {
                     throw ImageProcessingError.invalid(
-                        "Build126 旧配方必须匹配 8-bit sRGB，不允许自动改变输入位深"
+                        "RAW 原片直通仅支持精细全光学配方，不支持 8-bit DIR 像素直连；本次已放弃。"
                     )
+                }
+                guard recipe.inputContract == "rawACES2065" || recipe.inputContract == nil else {
+                    throw ImageProcessingError.invalid(
+                        "配方输入位深不兼容：要求 " + (recipe.inputContract ?? "rawACES2065") +
+                        "，当前为 RAW 原片直通（rawACES2065）；本次拒绝应用，原设置和预览不变。"
+                    )
+                }
+            } else {
+                // Check the exact captured input precision, not merely
+                // transport admission. Old Build126 recipes were STRICT 8-bit.
+                let expected=recipe.inputContract ?? "uint8SRGB"
+                guard let p=photoInputProfile,
+                      originalPhotoData != nil,!rawFastModeActive,p.directCompatible else {
+                    throw ImageProcessingError.invalid(
+                        "配方要求 " + expected +
+                        "；当前 RAW／照片没有已认证的可直连像素副本。" +
+                        "本次已放弃，原设置和预览不变。"
+                    )
+                }
+                let actual=currentRecipeInputContract()
+                guard actual==expected else {
+                    throw ImageProcessingError.invalid(
+                        "配方输入位深不兼容：要求 " + expected +
+                        "，当前 " + (actual ?? p.summary) +
+                        "。8-bit 绝不假装 Float32，Float32 也不暗降为 8-bit；" +
+                        "本次拒绝应用，原设置和预览不变。"
+                    )
+                }
+                if expected=="uint8SRGB" {
+                    guard p.declaredDepth==8,p.decodedDepth==8,
+                          p.color == .sRGB,!p.hasAlphaChannel,
+                          !p.floatingComponents else {
+                        throw ImageProcessingError.invalid(
+                            "Build126 旧配方必须匹配 8-bit sRGB，不允许自动改变输入位深"
+                        )
+                    }
                 }
             }
             guard bs["spatialDIREnabled"]==true,
@@ -2678,16 +2698,21 @@ final class PhotoEditorModel: ObservableObject {
                     } catch {
                         await MainActor.run {
                             guard !Task.isCancelled, revision==self.originalMetalPreviewVersion else {return}
-                            self.processedPreview=nil
-                            if let generation=activeRAWGeneration,
-                               generation==self.activeSimulationGeneration {
-                                // Keep the selected material pending so a
-                                // failed RAW render cannot export an old frame.
+                            if self.isRecipeApplying {
                                 self.activeSimulationGeneration=nil
-                                self.busy=false
+                                self.rejectRecipePreview(error.localizedDescription)
+                            } else {
+                                self.processedPreview=nil
+                                if let generation=activeRAWGeneration,
+                                   generation==self.activeSimulationGeneration {
+                                    // Keep the selected material pending so a
+                                    // failed RAW render cannot export an old frame.
+                                    self.activeSimulationGeneration=nil
+                                    self.busy=false
+                                }
+                                self.status="RAW 原片精细冲印失败（禁止降级）：" +
+                                    error.localizedDescription
                             }
-                            self.status="RAW 原片精细冲印失败（禁止降级）：" +
-                                error.localizedDescription
                         }
                     }
                 }
