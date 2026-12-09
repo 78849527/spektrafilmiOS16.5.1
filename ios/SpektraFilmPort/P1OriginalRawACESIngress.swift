@@ -400,7 +400,7 @@ enum P1OriginalRawACESIngress {
             guard working.width==plan.sourceWidth,working.height==plan.sourceHeight else {
                 throw Failure.invalid("RAW 先缩后冲实际裁切尺寸与确认计划不一致")
             }
-            let bytes=UInt64(w)*UInt64(h)*24+16*1024*1024
+            let bytes=UInt64(w)*UInt64(h)*24+(plan.dimensions.reduced ? 16*1024*1024 : 0)
             if let available=SafeExportResolution.currentProcessHeadroom(),
                 bytes>(available/10)*8 {
                 throw Failure.invalid("RAW 先缩后冲缩图缓冲内存不足")

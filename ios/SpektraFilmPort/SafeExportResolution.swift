@@ -161,7 +161,8 @@ enum SafeExportResolution {
         case .original: percentage = originalBudgetPercent
         case .safe: percentage = intelligentBudgetPercent
         case .economy: percentage = economyBudgetPercent
-        case .megapixels, .rawPreOptical800Area, .rawPreOptical800Lanczos3: percentage = originalBudgetPercent
+        case .megapixels: percentage = originalBudgetPercent
+        case .rawPreOptical800Area, .rawPreOptical800Lanczos3: percentage = originalBudgetPercent
         }
         let allowance: UInt64
         switch mode {

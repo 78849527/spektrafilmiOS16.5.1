@@ -3178,7 +3178,7 @@ final class PhotoEditorModel: ObservableObject {
             let packedBytes=UInt64(inputCrop?.sourceWidth ?? opticalWidth) *
                 UInt64(inputCrop?.sourceHeight ?? opticalHeight)*6 +
                 (inputCrop == nil ? 0 : UInt64(opticalWidth)*UInt64(opticalHeight)*6)
-            let resizePeak=packedBytes+n*24+16*1024*1024
+            let resizePeak=packedBytes+n*24+(geometry.dimensions.reduced ? 16*1024*1024 : 0)
             let peak=max(optical.estimatedPeakBytes,max(resizePeak,n*48))
             let plan=try SafeExportResolution.capture(width:opticalWidth,height:opticalHeight,
                 mode:resolution,estimatedBytesPerPixel:(peak+n-1)/n)
