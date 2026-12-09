@@ -274,7 +274,14 @@ jobs:
           feedback=(root/'OPTDeviceFeedback.swift').read_text()
           assert 'OPTDeviceFeedback.measure(operation,' in ingress
           assert 'full_cache_hit' in ingress and 'preview_cache_hit' in ingress
-          assert ingress.count('phaseMemoryObserver:{OPTDeviceFeedback.mark($0)}')==3
+          # Keep all three original telemetry bindings, plus the explicit new route.
+          preopt=ingress.split('static func developPreOptical800(',1)[1].split('static func developSourceCandidate(',1)[0]
+          assert ingress.replace(preopt,'',1).count('phaseMemoryObserver:{OPTDeviceFeedback.mark($0)}')==3
+          assert preopt.count('phaseMemoryObserver:{OPTDeviceFeedback.mark($0)}')==1
+          assert 'preOpticalPackedACES16(' in preopt and 'developInPlace(&frame' in preopt
+          assert preopt.index('preOpticalPackedACES16(')<preopt.index('developInPlace(&frame')
+          assert 'clearAllInputCaches(reason:"raw_800_preoptical")' in preopt
+          assert 'filmDensityReuse:' not in preopt and 'developPreview' not in preopt
           assert 'consumeExistingFilmDensity:true' in ingress
           assert 'export_hot_plan_admitted' in ingress
           reduced=ingress.split('static func developPreviewWithGeometry(',1)[1]
