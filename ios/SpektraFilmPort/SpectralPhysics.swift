@@ -2059,6 +2059,16 @@ struct SpectralPhysics {
                 }
             }
         }
+        let channelTables=(0..<3).map { ch in
+            OriginalSourcePhysicalGrain.MeasuredLayers.ChannelTable(
+                sign:sign,
+                axis:axes[ch],
+                reciprocals:usePreparedReciprocals ? reciprocals[ch] : nil,
+                layer0:(0..<256).map { layers[$0*9+ch] },
+                layer1:(0..<256).map { layers[$0*9+3+ch] },
+                layer2:(0..<256).map { layers[$0*9+6+ch] }
+            )
+        }
         return OriginalSourcePhysicalGrain.MeasuredLayers(
             maxima:maxima,
             sublayers:{ density in
@@ -2071,7 +2081,8 @@ struct SpectralPhysics {
             },
             channelSublayersInto:{ density,channel,output in
                 try writeSourceSublayers(density,&output,channel:channel)
-            }
+            },
+            channelTables:channelTables
         )
     }
 

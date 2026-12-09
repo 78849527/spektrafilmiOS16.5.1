@@ -49,6 +49,8 @@ struct FloatingEditorWorkspace: View {
     // A single lower editor is mounted by the explicit "调整" button.
     @State private var controlsVisible = false
     @State private var unifiedEditorExpanded = false
+    @State private var editorTallMode = false
+    @State private var quickStockPicker: QuickStockKind? = nil
     @State private var selectedEditorPage: EditorPage = .adjustment
     @State private var selectedDailyCategory: DailyCategory = .light
     @State private var selectedProcessStage: ProcessStage = .film
@@ -79,6 +81,10 @@ struct FloatingEditorWorkspace: View {
     @AppStorage("sf.build127.filmFavorites") private var favoriteFilmIDsStored=""
     @AppStorage("sf.build127.recentFilms") private var recentFilmIDsStored=""
     @State private var recipeApplyError:String?
+
+    private enum QuickStockKind {
+        case film, paper
+    }
 
     // View-only grouping: changing a page does not change source algorithms.
     private enum EditorPage: String {
@@ -812,7 +818,7 @@ struct FloatingEditorWorkspace: View {
                         previewArea(size: previewSlot.size)
                             .frame(width: previewSlot.size.width,
                                    height: previewSlot.size.height,
-                                   alignment: .top)
+                                   alignment: .center)
                             .clipped()
                             .overlay(alignment:.top) {
                                 if model.hasPhoto {
@@ -822,29 +828,30 @@ struct FloatingEditorWorkspace: View {
                                 }
                             }
                     }
+                    if model.hasPhoto {
+                        quickStockStrip
+                            .padding(.horizontal, 8)
+                    }
+                    if unifiedEditorExpanded && model.hasPhoto {
+                        let compactHeight = min(192, max(158, available.height * 0.24))
+                        let tallHeight = min(372, max(286, available.height * 0.46))
+                        let panelHeight = editorTallMode ? tallHeight : compactHeight
+                        unifiedEditorDock(width: max(260, available.width - 16),
+                                          maxHeight: panelHeight - 44)
+                            .padding(.horizontal, 8)
+                            .alert(item:$switchExplanation) { notice in
+                                Alert(
+                                    title:Text(notice.title),
+                                    message:Text(notice.details),
+                                    dismissButton:.default(Text("知道了"))
+                                )
+                            }
+                    }
                     bottomToolbar
                         .padding(.horizontal, 8)
                         .padding(.bottom, 7)
                 }
                 .frame(width: available.width, height: available.height)
-            }
-            // Single lower menu; NO left/right edge tabs or snapped
-            // drawers. The bottom "调整" button is the only entry.
-            .overlay(alignment: .bottom) {
-                if unifiedEditorExpanded && model.hasPhoto {
-                    let panelHeight = min(392, max(286, available.height * 0.50))
-                    unifiedEditorDock(width: max(260, available.width - 16),
-                                      maxHeight: panelHeight - 44)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 63)
-                        .alert(item:$switchExplanation) { notice in
-                            Alert(
-                                title:Text(notice.title),
-                                message:Text(notice.details),
-                                dismissButton:.default(Text("知道了"))
-                            )
-                        }
-                }
             }
             .sheet(item:$precisionEdit) { request in
                 PrecisionEntrySheet(request:request)
@@ -868,6 +875,12 @@ struct FloatingEditorWorkspace: View {
                 photoScale=1
                 compareFraction=0.5
                 pendingSourceMode=nil
+                quickStockPicker=nil
+            }
+            .onChange(of: selectedFilmID) { _ in
+                if isReversal && quickStockPicker == .paper {
+                    quickStockPicker = nil
+                }
             }
             .confirmationDialog("原版像素输入检测",isPresented:$sourceInputCompatibilityAlert,
                                 titleVisibility:.visible) {
@@ -935,7 +948,7 @@ struct FloatingEditorWorkspace: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: size.width, height: size.height,
-                           alignment: .top)
+                           alignment: .center)
                     .scaleEffect(photoScale, anchor: .top)
             } else {
                 VStack(spacing: 11) {
@@ -1601,6 +1614,227 @@ struct FloatingEditorWorkspace: View {
         }
     }
 
+    private var supportedFilmsOrdered: [MeasuredStock] {
+        let supported = films.filter { SpectralPhysics.supportedFilmIDs.contains($0.id) }
+        let favOrder = favoriteFilmIDs
+        let favSet = Set(favOrder)
+        let favorites = favOrder.compactMap { id in supported.first(where: { $0.id == id }) }
+        let rest = supported.filter { !favSet.contains($0.id) }
+        return favorites + rest
+    }
+
+    private var supportedPapersOrdered: [MeasuredStock] {
+        media.filter { SpectralPhysics.supportedPaperIDs.contains($0.id) }
+    }
+
+    private func stepQuickStock(film: Bool, delta: Int) {
+        guard !model.busy else { return }
+        let list = film ? supportedFilmsOrdered : supportedPapersOrdered
+        guard !list.isEmpty else { return }
+        let currentID = film ? selectedFilmID : selectedPaperID
+        let currentIndex = list.firstIndex(where: { $0.id == currentID }) ?? 0
+        let nextIndex = (currentIndex + delta + list.count) % list.count
+        let nextID = list[nextIndex].id
+        if film {
+            recordRecentFilm(nextID)
+            if selectedFilmID != nextID { selectedFilmID = nextID }
+        } else {
+            if selectedPaperID != nextID { selectedPaperID = nextID }
+        }
+    }
+
+    @ViewBuilder
+    private var quickStockStrip: some View {
+        let filmTitle = films.first(where: { $0.id == selectedFilmID }).map { shortName($0) } ?? selectedFilmID
+        let paperTitle = media.first(where: { $0.id == selectedPaperID }).map { shortName($0) } ?? selectedPaperID
+        VStack(spacing: 4) {
+            if let activePicker = quickStockPicker,
+               !(activePicker == .paper && isReversal) {
+                let isFilm = activePicker == .film
+                let items = isFilm ? supportedFilmsOrdered : supportedPapersOrdered
+                let activeID = isFilm ? selectedFilmID : selectedPaperID
+                ScrollViewReader { scroll in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 6) {
+                            ForEach(items) { stock in
+                                let selected = activeID == stock.id
+                                Button {
+                                    guard !model.busy else { return }
+                                    if isFilm {
+                                        recordRecentFilm(stock.id)
+                                        if selectedFilmID != stock.id { selectedFilmID = stock.id }
+                                    } else {
+                                        if selectedPaperID != stock.id { selectedPaperID = stock.id }
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        if isFilm && isFavoriteFilm(stock.id) {
+                                            Image(systemName: "star.fill")
+                                                .font(.system(size: 8))
+                                                .foregroundColor(.accentColor)
+                                        }
+                                        Text(shortName(stock))
+                                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(selected ? .accentColor : .primary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(
+                                        selected
+                                            ? Color.accentColor.opacity(0.20)
+                                            : Color.primary.opacity(0.08),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(
+                                            selected ? Color.accentColor.opacity(0.7) : Color.clear,
+                                            lineWidth: 1
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(model.busy)
+                                .id(stock.id)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                    .onAppear {
+                        scroll.scrollTo(activeID, anchor: .center)
+                    }
+                    .onChange(of: activeID) { newID in
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            scroll.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+                .frame(height: 34)
+                .background(
+                    Color(uiColor: .secondarySystemBackground).opacity(0.92),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+            }
+
+            HStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    Button { stepQuickStock(film: true, delta: -1) } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(model.busy)
+                    .accessibilityLabel("上一款胶片")
+
+                    Button {
+                        quickStockPicker = quickStockPicker == .film ? nil : .film
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "film")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                            Text(filmTitle)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: quickStockPicker == .film ? "chevron.down" : "chevron.up")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("快速选择胶片，当前 " + filmTitle)
+
+                    Button { stepQuickStock(film: true, delta: 1) } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 24, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(model.busy)
+                    .accessibilityLabel("下一款胶片")
+                }
+                .padding(.horizontal, 2)
+                .frame(maxWidth: .infinity, minHeight: 34)
+                .background(
+                    quickStockPicker == .film
+                        ? Color.accentColor.opacity(0.18)
+                        : Color(uiColor: .secondarySystemBackground).opacity(0.90),
+                    in: RoundedRectangle(cornerRadius: 11)
+                )
+
+                if isReversal {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10))
+                        Text("反转片直扫")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(
+                        Color(uiColor: .secondarySystemBackground).opacity(0.75),
+                        in: RoundedRectangle(cornerRadius: 11)
+                    )
+                } else {
+                    HStack(spacing: 0) {
+                        Button { stepQuickStock(film: false, delta: -1) } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 24, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(model.busy)
+                        .accessibilityLabel("上一款相纸")
+
+                        Button {
+                            quickStockPicker = quickStockPicker == .paper ? nil : .paper
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.plaintext")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                Text(paperTitle)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: quickStockPicker == .paper ? "chevron.down" : "chevron.up")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("快速选择相纸，当前 " + paperTitle)
+
+                        Button { stepQuickStock(film: false, delta: 1) } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .frame(width: 24, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(model.busy)
+                        .accessibilityLabel("下一款相纸")
+                    }
+                    .padding(.horizontal, 2)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .background(
+                        quickStockPicker == .paper
+                            ? Color.accentColor.opacity(0.18)
+                            : Color(uiColor: .secondarySystemBackground).opacity(0.90),
+                        in: RoundedRectangle(cornerRadius: 11)
+                    )
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(.primary)
+        }
+    }
+
     /// One full-width bottom editor: titles switch content, not separate
     /// drawers. Keep the existing AnyView-based detail tree intact.
     private func unifiedEditorDock(width: CGFloat, maxHeight: CGFloat) -> some View {
@@ -1674,10 +1908,18 @@ struct FloatingEditorWorkspace: View {
                     .disabled(!model.hasPhoto || model.busy)
                     .accessibilityLabel("应用模拟")
                 }
+                Button {
+                    editorTallMode.toggle()
+                } label: {
+                    Image(systemName: editorTallMode ? "chevron.down" : "chevron.up")
+                        .font(.caption)
+                        .frame(width: 28, height: 34)
+                }
+                .accessibilityLabel(editorTallMode ? "收窄调整面板高度" : "展开调整面板高度")
                 Button(action: closeUnifiedEditor) {
                     Image(systemName: "xmark")
                         .font(.caption)
-                        .frame(width: 33, height: 34)
+                        .frame(width: 30, height: 34)
                 }
                 .accessibilityLabel("关闭下方调整菜单")
             }

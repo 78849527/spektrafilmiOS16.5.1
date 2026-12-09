@@ -86,13 +86,25 @@ enum OPTDeterministicPixels {
         let aux: UnsafeMutablePointer<Double>?
         let transform: LaneTransform
         private let lock = NSLock()
+        private var nextStart = 0
         private var failure: (Int, Error)?
         init(rgb: UnsafeMutablePointer<Double>, aux: UnsafeMutablePointer<Double>?,
              transform: @escaping LaneTransform) {
             self.rgb = rgb; self.aux = aux; self.transform = transform
         }
+        func nextRange(total: Int, chunk: Int) -> Range<Int>? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let f = failure, nextStart >= f.0 { return nil }
+            guard nextStart < total else { return nil }
+            let lo = nextStart
+            let hi = min(total, lo + chunk)
+            nextStart = hi
+            return lo..<hi
+        }
         func run(_ pixels: Range<Int>) {
             for p in pixels {
+                if p & 4095 == 0 && Task.isCancelled { return }
                 let k = p * 3
                 let sample = SIMD3<Double>(rgb[k], rgb[k + 1], rgb[k + 2])
                 do {
@@ -127,20 +139,19 @@ enum OPTDeterministicPixels {
             try auxiliary.withUnsafeMutableBufferPointer { ab in
                 guard let base = rb.baseAddress else { throw Failure.shape }
                 let wave = LaneWave(rgb: base, aux: ab.isEmpty ? nil : ab.baseAddress, transform: transform)
-                let chunk = 32768
-                var start = 0
-                while start < pixels {
-                    try Task.checkCancellation()
-                    let first = start
-                    let end = min(pixels, first + workers * chunk)
-                    DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                        let lo = first + worker * chunk
-                        if lo < end { wave.run(lo..<min(end, lo + chunk)) }
+                try Task.checkCancellation()
+                if workers == 1 || pixels <= 16384 {
+                    wave.run(0..<pixels)
+                } else {
+                    let chunk = 16384
+                    DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                        while !Task.isCancelled, let span = wave.nextRange(total: pixels, chunk: chunk) {
+                            wave.run(span)
+                        }
                     }
-                    try wave.check()
-                    try Task.checkCancellation()
-                    start = end
                 }
+                try wave.check()
+                try Task.checkCancellation()
             }
         }
     }

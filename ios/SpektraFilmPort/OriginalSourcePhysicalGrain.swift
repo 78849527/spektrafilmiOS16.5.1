@@ -112,6 +112,17 @@ enum OriginalSourcePhysicalGrain {
         /// Write only indices sl*3+channel for the current production pass.
         /// All-channel observers retain the existing nine-value contract.
         var channelSublayersInto: (([Double], Int, inout [Double]) throws -> Void)? = nil
+        /// Contiguous per-channel 256-node Float64 lookup tables for zero-ARC,
+        /// lock-free parallel sublayer inversion (bit-exact with channelSublayersInto).
+        struct ChannelTable {
+            let sign: Double
+            let axis: [Double]
+            let reciprocals: [Double]?
+            let layer0: [Double]
+            let layer1: [Double]
+            let layer2: [Double]
+        }
+        var channelTables: [ChannelTable]? = nil
     }
 
     // Independent deterministic operations only: no reduction, FMA,
@@ -300,58 +311,126 @@ enum OriginalSourcePhysicalGrain {
                 // Invert only this channel's three measured layers when
                 // the production profile provides its exact channel writer.
                 // Keep 3 Float64 layers per pixel, not 9. RNG unchanged.
-                let invWorkers=(pixels>=65_536 && measured.channelSublayersInto != nil)
-                    ? min(4,max(1,ProcessInfo.processInfo.activeProcessorCount)) : 1
-                if invWorkers>1, let channelWriter=measured.channelSublayersInto {
+                if let tables=measured.channelTables, tables.count==3,
+                   tables[ch].axis.count==256,
+                   tables[ch].layer0.count==256,
+                   tables[ch].layer1.count==256,
+                   tables[ch].layer2.count==256,
+                   (tables[ch].reciprocals == nil || tables[ch].reciprocals!.count==255) {
                     try Task.checkCancellation()
+                    let table=tables[ch]
+                    let sign=table.sign
                     let minCh=minLayers[ch],maxCh=densityMax[ch],nCh=particleN[ch]
-                    var workerErrors=[String?](repeating:nil,count:invWorkers)
+                    let invWorkers=pixels>=65_536
+                        ? min(4,max(1,ProcessInfo.processInfo.activeProcessorCount)) : 1
+                    let chunkLock=NSLock()
+                    var nextPixel=0
+                    var firstError:String?=nil
+                    let chunk=16_384
+                    let recipArray=table.reciprocals ?? []
+                    let hasRecip=table.reciprocals != nil
                     densityCMY.withUnsafeBufferPointer { dBuf in
                         probabilities.withUnsafeMutableBufferPointer { pBuf in
                             rates.withUnsafeMutableBufferPointer { rBuf in
                                 layerInputs.withUnsafeMutableBufferPointer { lBuf in
-                                    workerErrors.withUnsafeMutableBufferPointer { eBuf in
-                                        let dPtr=dBuf.baseAddress!
-                                        let pPtr=pBuf.baseAddress!
-                                        let rPtr=rBuf.baseAddress!
-                                        let lPtr=lBuf.baseAddress!
-                                        let ePtr=eBuf.baseAddress!
-                                        DispatchQueue.concurrentPerform(iterations:invWorkers) { wIdx in
-                                            let p0=(pixels*wIdx)/invWorkers
-                                            let p1=(pixels*(wIdx+1))/invWorkers
-                                            var localCMY=[Double](repeating:0,count:3)
-                                            var localScratch=[Double](repeating:0,count:9)
-                                            do {
-                                                for p in p0..<p1 {
-                                                    if p & 4095 == 0 && Task.isCancelled {return}
-                                                    let k=p*3
-                                                    localCMY[0]=dPtr[k]
-                                                    localCMY[1]=dPtr[k+1]
-                                                    localCMY[2]=dPtr[k+2]
-                                                    try channelWriter(localCMY,ch,&localScratch)
-                                                    let s0=localScratch[ch]
-                                                    let s1=localScratch[3+ch]
-                                                    let s2=localScratch[6+ch]
-                                                    guard localScratch.count==9,
-                                                          s0.isFinite,s1.isFinite,s2.isFinite else {
-                                                        throw Failure.invalid("原版胶片当前通道三亚层密度无效")
-                                                    }
-                                                    if prepareFirstLayerDirect {
-                                                        let sourceD=s0+minCh
-                                                        let probability=min(1.0-1e-6,max(1e-6,sourceD/maxCh))
-                                                        let saturation=1.0-probability*uniformity*(1.0-1e-6)
-                                                        pPtr[p]=probability
-                                                        rPtr[p]=nCh/saturation
-                                                        lPtr[p*2]=s1
-                                                        lPtr[p*2+1]=s2
-                                                    } else {
-                                                        lPtr[p*3]=s0
-                                                        lPtr[p*3+1]=s1
-                                                        lPtr[p*3+2]=s2
+                                    table.axis.withUnsafeBufferPointer { aBuf in
+                                        table.layer0.withUnsafeBufferPointer { l0Buf in
+                                            table.layer1.withUnsafeBufferPointer { l1Buf in
+                                                table.layer2.withUnsafeBufferPointer { l2Buf in
+                                                    recipArray.withUnsafeBufferPointer { rcBuf in
+                                                        let dPtr=dBuf.baseAddress!
+                                                        let pPtr=pBuf.baseAddress!
+                                                        let rPtr=rBuf.baseAddress!
+                                                        let lPtr=lBuf.baseAddress!
+                                                        let aPtr=aBuf.baseAddress!
+                                                        let l0Ptr=l0Buf.baseAddress!
+                                                        let l1Ptr=l1Buf.baseAddress!
+                                                        let l2Ptr=l2Buf.baseAddress!
+                                                        let rcPtr=hasRecip ? rcBuf.baseAddress : nil
+                                                        let a0=aPtr[0]
+                                                        let a255=aPtr[255]
+                                                        let runSpan:(Int,Int)->Void = { p0, p1 in
+                                                            for p in p0..<p1 {
+                                                                if p & 4095 == 0 && Task.isCancelled {return}
+                                                                let k=p*3
+                                                                let d0=dPtr[k],d1=dPtr[k+1],d2=dPtr[k+2]
+                                                                guard d0.isFinite,d1.isFinite,d2.isFinite else {
+                                                                    chunkLock.lock()
+                                                                    if firstError == nil {firstError="原版三亚层 CMY 输入错误"}
+                                                                    chunkLock.unlock()
+                                                                    return
+                                                                }
+                                                                let desired=dPtr[k+ch]*sign
+                                                                let first:Int
+                                                                let second:Int
+                                                                let t:Double
+                                                                if desired<=a0 {
+                                                                    first=0;second=0;t=0
+                                                                } else if desired>=a255 {
+                                                                    first=255;second=255;t=0
+                                                                } else {
+                                                                    var low=0
+                                                                    var high=256
+                                                                    while low<high {
+                                                                        let mid=(low+high)>>1
+                                                                        if desired<aPtr[mid] {high=mid}
+                                                                        else {low=mid+1}
+                                                                    }
+                                                                    first=low-1
+                                                                    second=low
+                                                                    let reciprocal:Double
+                                                                    if let rcPtr {
+                                                                        reciprocal=rcPtr[first]
+                                                                    } else {
+                                                                        let dx=aPtr[first+1]-aPtr[first]
+                                                                        reciprocal=dx == 0 ? 0.0 : 1.0/dx
+                                                                    }
+                                                                    t=(desired-aPtr[first])*reciprocal
+                                                                }
+                                                                let y00=l0Ptr[first],s0=y00+t*(l0Ptr[second]-y00)
+                                                                let y10=l1Ptr[first],s1=y10+t*(l1Ptr[second]-y10)
+                                                                let y20=l2Ptr[first],s2=y20+t*(l2Ptr[second]-y20)
+                                                                guard s0.isFinite,s1.isFinite,s2.isFinite else {
+                                                                    chunkLock.lock()
+                                                                    if firstError == nil {firstError="原版胶片当前通道三亚层密度无效"}
+                                                                    chunkLock.unlock()
+                                                                    return
+                                                                }
+                                                                if prepareFirstLayerDirect {
+                                                                    let sourceD=s0+minCh
+                                                                    let probability=min(1.0-1e-6,max(1e-6,sourceD/maxCh))
+                                                                    let saturation=1.0-probability*uniformity*(1.0-1e-6)
+                                                                    pPtr[p]=probability
+                                                                    rPtr[p]=nCh/saturation
+                                                                    lPtr[p*2]=s1
+                                                                    lPtr[p*2+1]=s2
+                                                                } else {
+                                                                    lPtr[p*3]=s0
+                                                                    lPtr[p*3+1]=s1
+                                                                    lPtr[p*3+2]=s2
+                                                                }
+                                                            }
+                                                        }
+                                                        if invWorkers == 1 {
+                                                            runSpan(0,pixels)
+                                                        } else {
+                                                            DispatchQueue.concurrentPerform(iterations:invWorkers) { _ in
+                                                                while !Task.isCancelled {
+                                                                    chunkLock.lock()
+                                                                    if firstError != nil || nextPixel >= pixels {
+                                                                        chunkLock.unlock()
+                                                                        return
+                                                                    }
+                                                                    let lo=nextPixel
+                                                                    let hi=min(pixels,lo+chunk)
+                                                                    nextPixel=hi
+                                                                    chunkLock.unlock()
+                                                                    runSpan(lo,hi)
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                            } catch {
-                                                ePtr[wIdx]=error.localizedDescription
                                             }
                                         }
                                     }
@@ -360,8 +439,8 @@ enum OriginalSourcePhysicalGrain {
                         }
                     }
                     try Task.checkCancellation()
-                    if let firstError=workerErrors.compactMap({$0}).first {
-                        throw Failure.invalid(firstError)
+                    if let err=firstError {
+                        throw Failure.invalid(err)
                     }
                 } else {
                     for p in 0..<pixels {
