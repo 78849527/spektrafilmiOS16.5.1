@@ -93,19 +93,79 @@ enum P1OriginalRawACESIngress {
             "width":String(plan.dimensions.width),"height":String(plan.dimensions.height)])
     }
 
+    /// Exact port of Python raw_file_processor.load_and_process_raw_file
+    /// white_balance modes: 'as_shot' (LibRaw camera WB), 'daylight' (LibRaw
+    /// daylight base, no CAT02), 'tungsten' (2850 K -> 6504 K CAT02 in linear
+    /// ACES2065-1), and 'custom' (temperature -> 6504 K CAT02 + green tint).
+    enum WhiteBalance: Equatable, Hashable {
+        case asShot
+        case daylight
+        case tungsten
+        case custom(temperature: Double, tint: Double? = nil)
+
+        static let tungstenTemperature: Double = 2850.0
+        static let daylightReferenceTemperature: Double = 6504.0
+
+        var useCameraWB: Bool {
+            if case .asShot = self { return true }
+            return false
+        }
+
+        var adaptationTemperature: Double? {
+            switch self {
+            case .asShot, .daylight: return nil
+            case .tungsten: return Self.tungstenTemperature
+            case .custom(let temperature, _): return temperature
+            }
+        }
+
+        var tintMultiplier: Double? {
+            switch self {
+            case .asShot, .daylight: return nil
+            case .tungsten: return 1.0
+            case .custom(_, let tint): return tint
+            }
+        }
+
+        func validate() throws {
+            if case .custom(let temperature, let tint) = self {
+                guard temperature.isFinite, temperature > 0 else {
+                    throw Failure.invalid("P1: 自定义 RAW 白平衡色温必须为有限正数")
+                }
+                if let tint {
+                    guard tint.isFinite, tint > 0 else {
+                        throw Failure.invalid("P1: 自定义 RAW Tint 绿通道乘数必须为有限正数")
+                    }
+                }
+            }
+        }
+    }
+
     struct Source {
         let width: Int
         let height: Int
         let packedRGB16: Data
         let decoderVersion: String
+        let useCameraWB: Bool
         let colorSpace = "ACES2065-1"
         let sourceCCTFEncoded = false
+
+        init(width: Int, height: Int, packedRGB16: Data,
+             decoderVersion: String, useCameraWB: Bool = true) {
+            self.width = width
+            self.height = height
+            self.packedRGB16 = packedRGB16
+            self.decoderVersion = decoderVersion
+            self.useCameraWB = useCameraWB
+        }
     }
 
     static func open(
-        _ url: URL, maximumAllowedPixels: Int = 0
+        _ url: URL, maximumAllowedPixels: Int = 0,
+        whiteBalance: WhiteBalance = .asShot
     ) throws -> Source {
         try Task.checkCancellation()
+        try whiteBalance.validate()
         guard try Build79RAWSignature.probeFile(url) != nil else {
             throw Failure.invalid("P1: 文件不是可验证的真实 RAW；不读内嵌 JPEG")
         }
@@ -113,7 +173,8 @@ enum P1OriginalRawACESIngress {
         // insufficient memory instead of switching to Apple RAW/sRGB/RGB8.
         let result = try SFBuild94LibRaw.decode(
             url, bitsPerComponent: 16, sourceLinearACES: true,
-            maximumAllowedPixels: maximumAllowedPixels
+            maximumAllowedPixels: maximumAllowedPixels,
+            useCameraWB: whiteBalance.useCameraWB
         )
         try Task.checkCancellation()
         let w = result.width, h = result.height
@@ -127,7 +188,8 @@ enum P1OriginalRawACESIngress {
             throw Failure.invalid("P1: 16-bit ACES RGB 通道字节数错误")
         }
         return Source(width: w, height: h, packedRGB16: bytes,
-                      decoderVersion: result.decoder)
+                      decoderVersion: result.decoder,
+                      useCameraWB: whiteBalance.useCameraWB)
     }
 
     // Hash the real source in bounded chunks; identical file metadata
@@ -166,10 +228,13 @@ enum P1OriginalRawACESIngress {
     // used by makeSourceFrame, without a second full Double allocation.
     static func verifiedExportDensityBytes(_ rawURL:URL,
         opticalSettings:OriginalSourcePhysicalImage.Parameters,width:Int,height:Int,
-        crop:Build141RAWPreCrop.Selection?) throws -> UInt64 {
-        guard crop==nil,SafeExportResolution.currentProcessHeadroom() != nil,
+        crop:Build141RAWPreCrop.Selection?,
+        whiteBalance:WhiteBalance = .asShot) throws -> UInt64 {
+        guard whiteBalance == .asShot,
+              crop==nil,SafeExportResolution.currentProcessHeadroom() != nil,
               let identity=try fullSourceKey(rawURL),
               let packed=fullInputCache.matchingValue(identity),
+              packed.useCameraWB == whiteBalance.useCameraWB,
               packed.width==width,packed.height==height,width>0,height>0,
               packed.packedRGB16.count==width*height*6 else{return 0}
         var p=opticalSettings
@@ -216,12 +281,13 @@ enum P1OriginalRawACESIngress {
     }
 
     private static func openFullEditorSource(
-        _ url:URL,maximumAllowedPixels:Int
+        _ url:URL,maximumAllowedPixels:Int,
+        whiteBalance:WhiteBalance = .asShot
     ) throws -> (source:Source,key:Build139RAWPreviewDownsample.FullSourceKey?,generation:UInt64) {
         let generation=fullInputCache.begin()
         let key=try fullSourceKey(url)
         let lookup=fullInputCache.takeWithDisposition(key,generation:generation)
-        if let cached=lookup.value {
+        if let cached=lookup.value, cached.useCameraWB == whiteBalance.useCameraWB {
             // No new native allocation on hit; the decoded bytes are
             // already resident. Keep the full-grid admission contract.
             guard cached.width>0,cached.height>0,
@@ -238,7 +304,7 @@ enum P1OriginalRawACESIngress {
             return (cached,key,generation)
         }
         OPTDeviceFeedback.mark("full_cache_miss_decode_begin",["reason":lookup.reason])
-        let source=try open(url,maximumAllowedPixels:maximumAllowedPixels)
+        let source=try open(url,maximumAllowedPixels:maximumAllowedPixels,whiteBalance:whiteBalance)
         OPTDeviceFeedback.mark("decode_done",["width":String(source.width),"height":String(source.height)])
         let verifiedKey=try fullSourceKey(url)
         // A changed readable source is not a trustworthy decode cache.
@@ -364,7 +430,8 @@ enum P1OriginalRawACESIngress {
             selection:crop
         )
         return Source(width:crop.width,height:crop.height,
-                      packedRGB16:bytes,decoderVersion:decoded.decoderVersion)
+                      packedRGB16:bytes,decoderVersion:decoded.decoderVersion,
+                      useCameraWB:decoded.useCameraWB)
     }
 
     /// Diagnostic-only full original optical engine call from a preserved RAW
@@ -379,8 +446,10 @@ enum P1OriginalRawACESIngress {
     /// Explicit 8MP experiment, independent of preview and full-grid density.
     static func developPreOptical800(
         _ rawURL:URL,opticalSettings:OriginalSourcePhysicalImage.Parameters,
-        crop:Build141RAWPreCrop.Selection?,plan:SafeExportResolution.Plan
+        crop:Build141RAWPreCrop.Selection?,plan:SafeExportResolution.Plan,
+        whiteBalance:WhiteBalance = .asShot
     ) throws -> OriginalSourcePixelIO.Frame {
+        try whiteBalance.validate()
         guard plan.mode.isRAWPreOptical800,plan.committedSourceBytes==0,
               !plan.fullSourceProcessing else {
             throw Failure.invalid("先缩后冲计划无效")
@@ -394,7 +463,7 @@ enum P1OriginalRawACESIngress {
         let w=plan.dimensions.width,h=plan.dimensions.height
         try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:selected)
         var frame:OriginalSourcePixelIO.Frame=try autoreleasepool {
-            let decoded=try open(rawURL)
+            let decoded=try open(rawURL,whiteBalance:whiteBalance)
             OPTDeviceFeedback.mark("decode_done",["width":String(decoded.width),"height":String(decoded.height)])
             let working=try selectedSource(decoded,crop:crop)
             guard working.width==plan.sourceWidth,working.height==plan.sourceHeight else {
@@ -414,7 +483,13 @@ enum P1OriginalRawACESIngress {
                 "algorithm":plan.mode == .rawPreOptical800Lanczos3 ? "lanczos3" : "area",
                 "inputWidth":String(working.width),"inputHeight":String(working.height),
                 "outputWidth":String(w),"outputHeight":String(h)])
-            return OriginalSourcePixelIO.Frame(width:w,height:h,rgb:result.rgb)
+            var adapted = result.rgb
+            try Build80OriginalRAWWhiteBalance.applyInPlace(
+                &adapted,
+                kelvin: whiteBalance.adaptationTemperature,
+                tint: whiteBalance.tintMultiplier
+            )
+            return OriginalSourcePixelIO.Frame(width:w,height:h,rgb:adapted)
         }
         // Packed source and crop have left scope. The original optical
         // engine computes pixel pitch from actual frame geometry.
@@ -424,7 +499,8 @@ enum P1OriginalRawACESIngress {
         recordOpticalOptions(selected,cropped:crop != nil)
         recordSerialGrainLifetime(selected,width:w,height:h,cacheAdmitted:false)
         try OriginalSourcePhysicalImage.developInPlace(&frame,parameters:selected,
-            phaseMemoryObserver:{OPTDeviceFeedback.mark($0)})
+            phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
+            useRealFFT2D:true)
         try Task.checkCancellation()
         OPTDeviceFeedback.mark("optics_done")
         return frame
@@ -434,8 +510,10 @@ enum P1OriginalRawACESIngress {
         _ rawURL: URL, opticalSettings: OriginalSourcePhysicalImage.Parameters,
         crop:Build141RAWPreCrop.Selection? = nil,
         retainDecodedSource:Bool = false,
-        consumeConfirmedDensity:Bool = false
+        consumeConfirmedDensity:Bool = false,
+        whiteBalance:WhiteBalance = .asShot
     ) throws -> OriginalSourcePixelIO.Frame {
+        try whiteBalance.validate()
         var selected = opticalSettings
         // Python raw_file_processor outputs linear ACES2065-1 by default;
         // ensure its samples can NEVER enter a display-sRGB transfer function.
@@ -454,7 +532,8 @@ enum P1OriginalRawACESIngress {
         if let crop { try crop.validate() }
         let acquisition=try openFullEditorSource(
             rawURL,
-            maximumAllowedPixels: crop == nil ? OriginalSourcePhysicalImage.maximumPixels : 0
+            maximumAllowedPixels: crop == nil ? OriginalSourcePhysicalImage.maximumPixels : 0,
+            whiteBalance: whiteBalance
         )
         let decoded=acquisition.source
         // Build141: geometry and memory are based on selected RAW pixels,
@@ -500,7 +579,7 @@ enum P1OriginalRawACESIngress {
                 throw Failure.invalid("原尺寸导出缓存已失效；请重新确认导出")
             }
             try OriginalSourcePhysicalImage.validateMemoryBudget(width:working.width,height:working.height,parameters:selected)
-            var frame = try makeSourceFrame(working,maximumAllowedPixels:OriginalSourcePhysicalImage.maximumPixels)
+            var frame = try makeSourceFrame(working,maximumAllowedPixels:OriginalSourcePhysicalImage.maximumPixels,whiteBalance:whiteBalance)
             OPTDeviceFeedback.mark("float64_input_ready")
             OPTDeviceFeedback.mark("full_density_cache_policy",["eligible":"true","reason":"confirmed_one_shot_export",
                 "retainPreview":"false","requiredHotHit":"true"])
@@ -508,7 +587,7 @@ enum P1OriginalRawACESIngress {
             try OriginalSourcePhysicalImage.developInPlace(&frame,parameters:selected,
                 phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},filmDensityReuse:fullDensityCache,
                 filmDensityReuseLease:densityLease,allowSeededGrainDensityReuse:allowSeededFull,
-                consumeExistingFilmDensity:true)
+                consumeExistingFilmDensity:true,useRealFFT2D:true)
             try Task.checkCancellation()
             OPTDeviceFeedback.mark("optics_done")
             return frame
@@ -544,7 +623,8 @@ enum P1OriginalRawACESIngress {
                 width:working.width,height:working.height,parameters:selected)
         }
         var frame = try makeSourceFrame(
-            working, maximumAllowedPixels: OriginalSourcePhysicalImage.maximumPixels
+            working, maximumAllowedPixels: OriginalSourcePhysicalImage.maximumPixels,
+            whiteBalance: whiteBalance
         )
         OPTDeviceFeedback.mark("float64_input_ready")
         if reuseAllowed {
@@ -627,7 +707,8 @@ enum P1OriginalRawACESIngress {
             requireExistingFilmDensity:reuseAllowed && requireHotHit,
             diffusionFFTWorkers:useVerifiedFFT ? 2 : 1,
             reuseIdenticalDiffusionKernelRows:useVerifiedFFT,
-            postDiffusionScanWorkers:useVerifiedScan ? 2 : 1
+            postDiffusionScanWorkers:useVerifiedScan ? 2 : 1,
+            useRealFFT2D:true
         )
         try Task.checkCancellation()
         OPTDeviceFeedback.mark("optics_done")
@@ -984,10 +1065,12 @@ enum P1OriginalRawACESIngress {
     static func developPreviewCandidate(
         _ rawURL:URL,
         opticalSettings:OriginalSourcePhysicalImage.Parameters,
-        maxLongEdge:Int=1280
+        maxLongEdge:Int=1280,
+        whiteBalance:WhiteBalance = .asShot
     ) throws -> OriginalSourcePixelIO.Frame {
         try developPreviewWithGeometry(
-            rawURL,opticalSettings:opticalSettings,maxLongEdge:maxLongEdge
+            rawURL,opticalSettings:opticalSettings,maxLongEdge:maxLongEdge,
+            whiteBalance:whiteBalance
         ).frame
     }
 
@@ -998,8 +1081,10 @@ enum P1OriginalRawACESIngress {
         _ rawURL:URL,
         opticalSettings:OriginalSourcePhysicalImage.Parameters,
         maxLongEdge:Int=1280,
-        crop:Build141RAWPreCrop.Selection?=nil
+        crop:Build141RAWPreCrop.Selection?=nil,
+        whiteBalance:WhiteBalance = .asShot
     ) throws -> PreviewWithGeometry {
+        try whiteBalance.validate()
         var selected=opticalSettings
         selected.cameraInputColorSpace = .acesLinear
         try selected.validate()
@@ -1027,7 +1112,7 @@ enum P1OriginalRawACESIngress {
         )
         let reduced: Build139RAWPreviewDownsample.Frame
         let sourceWidth: Int, sourceHeight: Int
-        if let key, let cached = previewInputCache.lookup(key) {
+        if whiteBalance.useCameraWB, let key, let cached = previewInputCache.lookup(key) {
             OPTDeviceFeedback.mark("preview_cache_hit")
             reduced = cached.reduced
             sourceWidth = cached.sourceWidth
@@ -1041,7 +1126,8 @@ enum P1OriginalRawACESIngress {
             // The small optical preview has its own post-reduction gate.
             let decoded=try open(
                 rawURL,
-                maximumAllowedPixels:0
+                maximumAllowedPixels:0,
+                whiteBalance:whiteBalance
             )
             OPTDeviceFeedback.mark("decode_done",["width":String(decoded.width),"height":String(decoded.height)])
             let working=try selectedSource(decoded,crop:crop)
@@ -1053,7 +1139,7 @@ enum P1OriginalRawACESIngress {
             sourceWidth=decoded.width
             sourceHeight=decoded.height
             try Task.checkCancellation()
-            if let key, key == Build139RAWPreviewDownsample.CacheKey.make(
+            if whiteBalance.useCameraWB, let key, key == Build139RAWPreviewDownsample.CacheKey.make(
                 url:rawURL,crop:cropKey,maxLongEdge:maxLongEdge
             ) {
                 previewInputCache.store(.init(
@@ -1138,8 +1224,14 @@ enum P1OriginalRawACESIngress {
         try OriginalSourcePhysicalImage.validateMemoryBudget(
             width:reduced.width,height:reduced.height,parameters:selected
         )
+        var previewRGB = reduced.rgb
+        try Build80OriginalRAWWhiteBalance.applyInPlace(
+            &previewRGB,
+            kelvin: whiteBalance.adaptationTemperature,
+            tint: whiteBalance.tintMultiplier
+        )
         var frame=OriginalSourcePixelIO.Frame(
-            width:reduced.width,height:reduced.height,rgb:reduced.rgb
+            width:reduced.width,height:reduced.height,rgb:previewRGB
         )
         try OriginalSourcePhysicalImage.developInPlace(
             &frame,parameters:selected,phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
@@ -1147,7 +1239,8 @@ enum P1OriginalRawACESIngress {
             filmDensityReuseLease:reuseAllowed ? densityLease : nil,
             allowSeededGrainDensityReuse:allowSeededPreview,
             paperDensityReuse:paperAllowed ? previewPaperDensityCache : nil,
-            paperDensityReuseLease:paperAllowed ? paperLease : nil
+            paperDensityReuseLease:paperAllowed ? paperLease : nil,
+            useRealFFT2D:true
         )
         if paperAllowed && !canRetainPreviewDensity(bytes:densityBytes*2) {
             previewPaperDensityCache.clear()
@@ -1181,8 +1274,10 @@ enum P1OriginalRawACESIngress {
     /// Caller must separately validate downstream memory and stage gamut.
     /// Never reinterpret these linear ACES values as encoded sRGB.
     static func makeSourceFrame(
-        _ source: Source, maximumAllowedPixels: Int
+        _ source: Source, maximumAllowedPixels: Int,
+        whiteBalance: WhiteBalance = .asShot
     ) throws -> OriginalSourcePixelIO.Frame {
+        try whiteBalance.validate()
         try OriginalSourcePixelIO.validatePixelDimensions(
             width: source.width, height: source.height,
             maximumAllowedPixels: maximumAllowedPixels
@@ -1201,6 +1296,11 @@ enum P1OriginalRawACESIngress {
                 rgb[i] = Double(Float(sample) / Float(65535.0))
             }
         }
+        try Build80OriginalRAWWhiteBalance.applyInPlace(
+            &rgb,
+            kelvin: whiteBalance.adaptationTemperature,
+            tint: whiteBalance.tintMultiplier
+        )
         return OriginalSourcePixelIO.Frame(
             width: source.width, height: source.height, rgb: rgb
         )

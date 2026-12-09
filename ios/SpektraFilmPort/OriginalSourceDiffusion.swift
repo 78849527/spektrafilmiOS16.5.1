@@ -527,6 +527,108 @@ enum OriginalSourceDiffusion {
         }
     }
 
+    /// Exact Float64 real-to-complex / complex-to-real 1D FFT of length N (power of 2 >= 2)
+    /// backed by a length-(N/2) complex ExactFFTPlan. Mathematically equivalent to
+    /// NumPy/SciPy rfft/irfft at IEEE 754 Float64 precision.
+    private final class ExactRealFFTPlan {
+        let n: Int
+        let half: Int
+        let inverse: Bool
+        let plan: ExactFFTPlan
+        let wr: [Double]
+        let wi: [Double]
+
+        init(_ n: Int, inverse: Bool) {
+            precondition(n >= 2 && n.nonzeroBitCount == 1)
+            self.n = n
+            self.half = n >> 1
+            self.inverse = inverse
+            self.plan = ExactFFTPlan(half, inverse: inverse)
+            var c = [Double](repeating: 0.0, count: half)
+            var s = [Double](repeating: 0.0, count: half)
+            let sign = inverse ? 2.0 : -2.0
+            for k in 0..<half {
+                let angle = sign * Double.pi * Double(k) / Double(n)
+                c[k] = cos(angle)
+                s[k] = sin(angle)
+            }
+            self.wr = c
+            self.wi = s
+        }
+
+        @inline(__always)
+        func forwardRow(
+            _ input: UnsafePointer<Double>,
+            _ outReal: UnsafeMutablePointer<Double>,
+            _ outImag: UnsafeMutablePointer<Double>,
+            scratchReal sr: UnsafeMutablePointer<Double>,
+            scratchImag si: UnsafeMutablePointer<Double>
+        ) {
+            for k in 0..<half {
+                sr[k] = input[k << 1]
+                si[k] = input[(k << 1) | 1]
+            }
+            plan.transform(sr, si)
+            outReal[0] = sr[0] + si[0]
+            outImag[0] = 0.0
+            outReal[half] = sr[0] - si[0]
+            outImag[half] = 0.0
+            wr.withUnsafeBufferPointer { wrp in
+                wi.withUnsafeBufferPointer { wip in
+                    let c = wrp.baseAddress!, s = wip.baseAddress!
+                    for k in 1..<half {
+                        let nk = half - k
+                        let ar = sr[k], ai = si[k]
+                        let br = sr[nk], bi = -si[nk]
+                        let er = 0.5 * (ar + br)
+                        let ei = 0.5 * (ai + bi)
+                        let orVal = 0.5 * (ai - bi)
+                        let oiVal = -0.5 * (ar - br)
+                        let ck = c[k], sk = s[k]
+                        outReal[k] = er + (ck * orVal - sk * oiVal)
+                        outImag[k] = ei + (ck * oiVal + sk * orVal)
+                    }
+                }
+            }
+        }
+
+        @inline(__always)
+        func inverseRow(
+            _ inReal: UnsafePointer<Double>,
+            _ inImag: UnsafePointer<Double>,
+            _ output: UnsafeMutablePointer<Double>,
+            scratchReal sr: UnsafeMutablePointer<Double>,
+            scratchImag si: UnsafeMutablePointer<Double>
+        ) {
+            sr[0] = 0.5 * (inReal[0] + inReal[half])
+            si[0] = 0.5 * (inReal[0] - inReal[half])
+            wr.withUnsafeBufferPointer { wrp in
+                wi.withUnsafeBufferPointer { wip in
+                    let c = wrp.baseAddress!, s = wip.baseAddress!
+                    for k in 1..<half {
+                        let nk = half - k
+                        let ar = inReal[k], ai = inImag[k]
+                        let br = inReal[nk], bi = -inImag[nk]
+                        let er = 0.5 * (ar + br)
+                        let ei = 0.5 * (ai + bi)
+                        let dr = 0.5 * (ar - br)
+                        let di = 0.5 * (ai - bi)
+                        let ck = c[k], sk = s[k]
+                        let orVal = dr * ck - di * sk
+                        let oiVal = dr * sk + di * ck
+                        sr[k] = er - oiVal
+                        si[k] = ei + orVal
+                    }
+                }
+            }
+            plan.transform(sr, si)
+            for k in 0..<half {
+                output[k << 1] = sr[k]
+                output[(k << 1) | 1] = si[k]
+            }
+        }
+    }
+
     // Rows are contiguous and can be transformed in place. For the columns,
     // gather 16 neighboring columns a row at a time, transform each column
     // independently, then scatter a row at a time. No extra whole grid.
@@ -536,9 +638,10 @@ enum OriginalSourceDiffusion {
     // buffers; no extra full grid, no changed butterfly or complex multiply.
     private static func transformSpans(_ r:UnsafeMutablePointer<Double>,_ i:UnsafeMutablePointer<Double>,
         count:Int,step:Int,plan:ExactFFTPlan,workers:Int) {
-        if workers==2 && count>1 {
-            DispatchQueue.concurrentPerform(iterations:2) {worker in
-                let first=count*worker/2,last=count*(worker+1)/2
+        if workers>1 && count>1 {
+            let activeWorkers=min(workers,count)
+            DispatchQueue.concurrentPerform(iterations:activeWorkers) {worker in
+                let first=count*worker/activeWorkers,last=count*(worker+1)/activeWorkers
                 for k in first..<last {
                     plan.transform(r.advanced(by:k*step),i.advanced(by:k*step))
                 }
@@ -996,6 +1099,321 @@ enum OriginalSourceDiffusion {
         }
         guard rgb.allSatisfy({$0.isFinite}) else {
             throw Failure.invalid("原版紧凑 FFT 输出包含 Inf/NaN")
+        }
+    }
+
+    /// Working memory for exact Float64 real-to-complex 2D FFT (half-spectrum columns).
+    static func compactRealScratchBytes(fftWidth: Int, fftHeight: Int, kernelSize: Int) -> UInt64 {
+        let halfW = fftWidth / 2 + 1
+        return UInt64(halfW) * UInt64(fftHeight) * 16 +
+            UInt64(halfW) * UInt64(kernelSize) * 16 +
+            UInt64(fftWidth) * 64 + UInt64(fftHeight) * 128 +
+            UInt64(min(fftColumnBlock, halfW)) * UInt64(fftHeight) * 16
+    }
+
+    /// Exact Float64 real-to-complex 2D FFT linear convolution (rfft2 / irfft2).
+    /// Exploits Hermitian symmetry of real-valued images and PSFs to halve
+    /// spectral grid memory and column-FFT work, and runs inverse row FFTs only
+    /// on the `height` output rows. Preserves full PSF, reflect boundary, and
+    /// IEEE 754 Float64 accuracy (~1e-14 vs full complex reference).
+    static func applyCompactRealInPlace(
+        _ rgb: inout [Double], width: Int, height: Int, pixelUM: Double,
+        settings: Settings, usePreparedPSFCache: Bool = true,
+        fftWorkers: Int = 1, reuseIdenticalKernelRows: Bool = false,
+        rowReuseObserver: ((Int) -> Void)? = nil
+    ) throws {
+        try settings.validate()
+        guard (1...4).contains(fftWorkers) else {
+            throw Failure.invalid("实数 FFT 线程数配置无效")
+        }
+        guard width > 0, height > 0, width <= Int.max / height / 3,
+              rgb.count == width * height * 3, rgb.allSatisfy({ $0.isFinite }) else {
+            throw Failure.invalid("实数原版扩散需要完整有限的 Double RGB 光子帧")
+        }
+        if !settings.active || settings.strength <= 0 || settings.spatialScale <= 0 { return }
+        let fraction = scatterFraction(settings)
+        if fraction <= 0 { return }
+        let r = try radius(width: width, height: height, pixelUM: pixelUM, settings: settings)
+        let ks = 2 * r + 1, paddedW = width + 2 * r, paddedH = height + 2 * r
+        let fftW = max(2, try pow2(paddedW + ks - 1))
+        let fftH = try pow2(paddedH + ks - 1)
+        let halfW = fftW / 2 + 1
+        let grid = halfW * fftH
+        let required = compactRealScratchBytes(fftWidth: fftW, fftHeight: fftH, kernelSize: ks) +
+            UInt64(ks) * UInt64(ks) * 24 + UInt64(rgb.count) * 8
+        let available: UInt64
+        #if os(iOS)
+        available = UInt64(os_proc_available_memory())
+        #else
+        available = ProcessInfo.processInfo.physicalMemory / 3
+        #endif
+        guard available > 0, required <= (available / 10) * 8 else {
+            throw Failure.invalid("原版实数 Double FFT 尚需 \(required / 1_000_000) MB，当前可分配 \(available / 1_000_000) MB；不缩图、不缩 PSF")
+        }
+        let kernel = try (usePreparedPSFCache
+            ? preparedPSF(width: width, height: height, pixelUM: pixelUM, settings: settings)
+            : psf(width: width, height: height, pixelUM: pixelUM, settings: settings))
+        var ar = [Double](repeating: 0.0, count: grid)
+        var ai = [Double](repeating: 0.0, count: grid)
+        var kr = [Double](repeating: 0.0, count: ks * halfW)
+        var ki = [Double](repeating: 0.0, count: ks * halfW)
+        let forwardRow = ExactRealFFTPlan(fftW, inverse: false)
+        let inverseRow = ExactRealFFTPlan(fftW, inverse: true)
+        let forwardColumn = ExactFFTPlan(fftH, inverse: false)
+        let inverseColumn = ExactFFTPlan(fftH, inverse: true)
+        let block = min(fftColumnBlock, halfW)
+        var blockReal = [Double](repeating: 0.0, count: block * fftH)
+        var blockImag = [Double](repeating: 0.0, count: block * fftH)
+        var workerRows = [Double](repeating: 0.0, count: fftWorkers * fftW)
+        var workerSR = [Double](repeating: 0.0, count: fftWorkers * (fftW >> 1))
+        var workerSI = [Double](repeating: 0.0, count: fftWorkers * (fftW >> 1))
+        let halfLen = fftW >> 1
+
+        func zero(_ x: inout [Double]) {
+            let bytes = x.count * MemoryLayout<Double>.stride
+            x.withUnsafeMutableBufferPointer { if let ptr = $0.baseAddress { _ = memset(ptr, 0, bytes) } }
+        }
+
+        for c in 0..<3 {
+            try Task.checkCancellation()
+            if c > 0 { zero(&ar); zero(&ai) }
+
+            // 1. Reflect-pad each row into thread-local buffer and run real 1D forward FFT directly into half-spectrum grid.
+            try rgb.withUnsafeBufferPointer { source in
+                try ar.withUnsafeMutableBufferPointer { ap in
+                    try ai.withUnsafeMutableBufferPointer { bp in
+                        try workerRows.withUnsafeMutableBufferPointer { wrp in
+                            try workerSR.withUnsafeMutableBufferPointer { srp in
+                                try workerSI.withUnsafeMutableBufferPointer { sip in
+                                    let src = source.baseAddress!
+                                    let outR = ap.baseAddress!, outI = bp.baseAddress!
+                                    let rowScratch = wrp.baseAddress!
+                                    let srBase = srp.baseAddress!, siBase = sip.baseAddress!
+                                    for yStart in stride(from: 0, to: paddedH, by: 32) {
+                                        try Task.checkCancellation()
+                                        let batch = min(32, paddedH - yStart)
+                                        let activeWorkers = min(fftWorkers, batch)
+                                        let runRows: (Int) -> Void = { worker in
+                                            let lo = yStart + batch * worker / activeWorkers
+                                            let hi = yStart + batch * (worker + 1) / activeWorkers
+                                            let rb = rowScratch + worker * fftW
+                                            let sr = srBase + worker * halfLen
+                                            let si = siBase + worker * halfLen
+                                            for y in lo..<hi {
+                                                let sy = reflect(y - r, dimension: height)
+                                                let row = src + sy * width * 3 + c
+                                                for x in 0..<r { rb[x] = row[reflect(x - r, dimension: width) * 3] }
+                                                for x in 0..<width { rb[x + r] = row[x * 3] }
+                                                for x in (r + width)..<paddedW { rb[x] = row[reflect(x - r, dimension: width) * 3] }
+                                                if paddedW < fftW {
+                                                    _ = memset(rb + paddedW, 0, (fftW - paddedW) * MemoryLayout<Double>.stride)
+                                                }
+                                                forwardRow.forwardRow(rb, outR + y * halfW, outI + y * halfW, scratchReal: sr, scratchImag: si)
+                                            }
+                                        }
+                                        if activeWorkers > 1 {
+                                            DispatchQueue.concurrentPerform(iterations: activeWorkers, execute: runRows)
+                                        } else {
+                                            runRows(0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Forward column FFT over only halfW = fftW/2 + 1 columns.
+            try ar.withUnsafeMutableBufferPointer { ap in
+                try ai.withUnsafeMutableBufferPointer { bp in
+                    try blockReal.withUnsafeMutableBufferPointer { br in
+                        try blockImag.withUnsafeMutableBufferPointer { bi in
+                            let a = ap.baseAddress!, b = bp.baseAddress!
+                            let cr = br.baseAddress!, ci = bi.baseAddress!
+                            for x in stride(from: 0, to: halfW, by: block) {
+                                try Task.checkCancellation()
+                                let count = min(block, halfW - x)
+                                for y in 0..<fftH {
+                                    let origin = y * halfW + x
+                                    for j in 0..<count {
+                                        cr[j * fftH + y] = a[origin + j]
+                                        ci[j * fftH + y] = b[origin + j]
+                                    }
+                                }
+                                transformSpans(cr, ci, count: count, step: fftH, plan: forwardColumn, workers: fftWorkers)
+                                for y in 0..<fftH {
+                                    let origin = y * halfW + x
+                                    for j in 0..<count {
+                                        a[origin + j] = cr[j * fftH + y]
+                                        b[origin + j] = ci[j * fftH + y]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Kernel real row FFT (reused if identical bit-for-bit to previous channel).
+            var identicalRows = reuseIdenticalKernelRows && c > 0
+            if identicalRows {
+                for k in 0..<(ks * ks) {
+                    if k & 4095 == 0 { try Task.checkCancellation() }
+                    if kernel.data[k * 3 + c].bitPattern != kernel.data[k * 3 + c - 1].bitPattern {
+                        identicalRows = false; break
+                    }
+                }
+            }
+            if identicalRows {
+                rowReuseObserver?(c)
+            } else {
+                try kr.withUnsafeMutableBufferPointer { krp in
+                    try ki.withUnsafeMutableBufferPointer { kip in
+                        try workerRows.withUnsafeMutableBufferPointer { wrp in
+                            try workerSR.withUnsafeMutableBufferPointer { srp in
+                                try workerSI.withUnsafeMutableBufferPointer { sip in
+                                    let outKR = krp.baseAddress!, outKI = kip.baseAddress!
+                                    let rb = wrp.baseAddress!
+                                    let sr = srp.baseAddress!, si = sip.baseAddress!
+                                    for y in 0..<ks {
+                                        if y & 31 == 0 { try Task.checkCancellation() }
+                                        for x in 0..<ks { rb[x] = kernel.data[(y * ks + x) * 3 + c] }
+                                        if ks < fftW {
+                                            _ = memset(rb + ks, 0, (fftW - ks) * MemoryLayout<Double>.stride)
+                                        }
+                                        forwardRow.forwardRow(rb, outKR + y * halfW, outKI + y * halfW, scratchReal: sr, scratchImag: si)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Kernel column FFT + complex multiply over halfW columns, then inverse column FFT.
+            try ar.withUnsafeMutableBufferPointer { ap in
+                try ai.withUnsafeMutableBufferPointer { bp in
+                    try blockReal.withUnsafeMutableBufferPointer { br in
+                        try blockImag.withUnsafeMutableBufferPointer { bi in
+                            let a = ap.baseAddress!, b = bp.baseAddress!
+                            let cr = br.baseAddress!, ci = bi.baseAddress!
+                            for x in stride(from: 0, to: halfW, by: block) {
+                                try Task.checkCancellation()
+                                let count = min(block, halfW - x)
+                                for y in 0..<ks {
+                                    let offset = y * halfW + x
+                                    for j in 0..<count {
+                                        let k = j * fftH + y
+                                        cr[k] = kr[offset + j]; ci[k] = ki[offset + j]
+                                    }
+                                }
+                                if ks < fftH {
+                                    for j in 0..<count {
+                                        let base = j * fftH + ks
+                                        let zeroBytes = (fftH - ks) * MemoryLayout<Double>.stride
+                                        _ = memset(cr + base, 0, zeroBytes)
+                                        _ = memset(ci + base, 0, zeroBytes)
+                                    }
+                                }
+                                transformSpans(cr, ci, count: count, step: fftH, plan: forwardColumn, workers: fftWorkers)
+                                for y in 0..<fftH {
+                                    let offset = y * halfW + x
+                                    for j in 0..<count {
+                                        let k = j * fftH + y, idx = offset + j
+                                        let real = a[idx] * cr[k] - b[idx] * ci[k]
+                                        let imag = a[idx] * ci[k] + b[idx] * cr[k]
+                                        cr[k] = real; ci[k] = imag
+                                    }
+                                }
+                                // Fuse inverse column FFT directly on the already-gathered block!
+                                transformSpans(cr, ci, count: count, step: fftH, plan: inverseColumn, workers: fftWorkers)
+                                for y in 0..<height {
+                                    let srcY = y + 2 * r
+                                    let offset = srcY * halfW + x
+                                    for j in 0..<count {
+                                        let k = j * fftH + srcY
+                                        a[offset + j] = cr[k]
+                                        b[offset + j] = ci[k]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Real 1D inverse row FFT ONLY on the `height` output rows, blending directly into rgb.
+            try rgb.withUnsafeMutableBufferPointer { dst in
+                try ar.withUnsafeBufferPointer { ap in
+                    try ai.withUnsafeBufferPointer { bp in
+                        try workerRows.withUnsafeMutableBufferPointer { wrp in
+                            try workerSR.withUnsafeMutableBufferPointer { srp in
+                                try workerSI.withUnsafeMutableBufferPointer { sip in
+                                    let outRGB = dst.baseAddress!
+                                    let inR = ap.baseAddress!, inI = bp.baseAddress!
+                                    let rowScratch = wrp.baseAddress!
+                                    let srBase = srp.baseAddress!, siBase = sip.baseAddress!
+                                    for yStart in stride(from: 0, to: height, by: 32) {
+                                        try Task.checkCancellation()
+                                        let batch = min(32, height - yStart)
+                                        let activeWorkers = min(fftWorkers, batch)
+                                        let runInverse: (Int) -> Void = { worker in
+                                            let lo = yStart + batch * worker / activeWorkers
+                                            let hi = yStart + batch * (worker + 1) / activeWorkers
+                                            let rb = rowScratch + worker * fftW
+                                            let sr = srBase + worker * halfLen
+                                            let si = siBase + worker * halfLen
+                                            for y in lo..<hi {
+                                                let srcY = y + 2 * r
+                                                inverseRow.inverseRow(inR + srcY * halfW, inI + srcY * halfW, rb, scratchReal: sr, scratchImag: si)
+                                                let baseOut = y * width * 3 + c
+                                                for x in 0..<width {
+                                                    let idx = baseOut + x * 3
+                                                    outRGB[idx] = (1.0 - fraction) * outRGB[idx] + fraction * rb[x + 2 * r]
+                                                }
+                                            }
+                                        }
+                                        if activeWorkers > 1 {
+                                            DispatchQueue.concurrentPerform(iterations: activeWorkers, execute: runInverse)
+                                        } else {
+                                            runInverse(0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard rgb.allSatisfy({ $0.isFinite }) else {
+            throw Failure.invalid("原版实数 FFT 输出包含 Inf/NaN")
+        }
+    }
+
+    /// Host/device self-test verifying exact Float64 parity (< 1e-12) between
+    /// real-to-complex 2D FFT and the existing complex reference across all 4 PSF families.
+    static func verifyRealFFT2D() throws {
+        let w = 64, h = 48, pixelUM = 250.0
+        var input = [Double](repeating: 0.0, count: w * h * 3)
+        for p in 0..<(w * h) {
+            input[p * 3] = Double((p * 7) % 101) / 100.0
+            input[p * 3 + 1] = Double((p * 13) % 97) / 96.0
+            input[p * 3 + 2] = Double((p * 19) % 89) / 88.0
+        }
+        for family in Family.allCases {
+            let cfg = Settings(active: true, family: family, strength: 0.35, spatialScale: 0.5)
+            var ref = input
+            try applyCompactInPlace(&ref, width: w, height: h, pixelUM: pixelUM, settings: cfg, usePreparedPSFCache: false)
+            var got = input
+            try applyCompactRealInPlace(&got, width: w, height: h, pixelUM: pixelUM, settings: cfg, usePreparedPSFCache: false, fftWorkers: 2, reuseIdenticalKernelRows: true)
+            var maxErr = 0.0
+            for i in ref.indices { maxErr = max(maxErr, abs(ref[i] - got[i])) }
+            guard maxErr < 1e-12 else {
+                throw Failure.invalid("Real FFT2D \(family.rawValue) parity mismatch: \(maxErr)")
+            }
         }
     }
 

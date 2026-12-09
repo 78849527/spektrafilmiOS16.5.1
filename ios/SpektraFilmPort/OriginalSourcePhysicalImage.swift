@@ -79,6 +79,71 @@ enum OPTDeterministicPixels {
             }
         }
     }
+
+    typealias LaneTransform = (Int, SIMD3&lt;Double&gt;) throws -> (rgb: SIMD3&lt;Double&gt;, auxiliary: SIMD3&lt;Double&gt;?)
+    private final class LaneWave: @unchecked Sendable {
+        let rgb: UnsafeMutablePointer<Double>
+        let aux: UnsafeMutablePointer<Double>?
+        let transform: LaneTransform
+        private let lock = NSLock()
+        private var failure: (Int, Error)?
+        init(rgb: UnsafeMutablePointer<Double>, aux: UnsafeMutablePointer<Double>?,
+             transform: @escaping LaneTransform) {
+            self.rgb = rgb; self.aux = aux; self.transform = transform
+        }
+        func run(_ pixels: Range<Int>) {
+            for p in pixels {
+                let k = p * 3
+                let sample = SIMD3<Double>(rgb[k], rgb[k + 1], rgb[k + 2])
+                do {
+                    let result = try transform(p, sample)
+                    if aux == nil {
+                        guard result.auxiliary == nil else { throw Failure.shape }
+                    } else {
+                        guard let values = result.auxiliary else { throw Failure.shape }
+                        aux![k] = values[0]; aux![k + 1] = values[1]; aux![k + 2] = values[2]
+                    }
+                    rgb[k] = result.rgb[0]; rgb[k + 1] = result.rgb[1]; rgb[k + 2] = result.rgb[2]
+                } catch {
+                    lock.lock()
+                    if failure == nil || p < failure!.0 { failure = (p, error) }
+                    lock.unlock()
+                    return
+                }
+            }
+        }
+        func check() throws {
+            lock.lock(); defer { lock.unlock() }
+            if let failure { throw failure.1 }
+        }
+    }
+    static func applyLanes(_ rgb: inout [Double], auxiliary: inout [Double],
+                           workers: Int, transform: @escaping LaneTransform) throws {
+        guard !rgb.isEmpty, rgb.count % 3 == 0,
+              auxiliary.isEmpty || auxiliary.count == rgb.count,
+              (1...4).contains(workers) else { throw Failure.shape }
+        let pixels = rgb.count / 3
+        try rgb.withUnsafeMutableBufferPointer { rb in
+            try auxiliary.withUnsafeMutableBufferPointer { ab in
+                guard let base = rb.baseAddress else { throw Failure.shape }
+                let wave = LaneWave(rgb: base, aux: ab.isEmpty ? nil : ab.baseAddress, transform: transform)
+                let chunk = 32768
+                var start = 0
+                while start < pixels {
+                    try Task.checkCancellation()
+                    let first = start
+                    let end = min(pixels, first + workers * chunk)
+                    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                        let lo = first + worker * chunk
+                        if lo < end { wave.run(lo..<min(end, lo + chunk)) }
+                    }
+                    try wave.check()
+                    try Task.checkCancellation()
+                    start = end
+                }
+            }
+        }
+    }
 }
 // END OPT_DETERMINISTIC_PIXEL_WORKERS
 
@@ -1008,7 +1073,8 @@ enum OriginalSourcePhysicalImage {
         diffusionFFTWorkers:Int=1,
         reuseIdenticalDiffusionKernelRows:Bool=false,
         postDiffusionScanWorkers:Int=1,
-        compactPixelWorkers:Int=1
+        compactPixelWorkers:Int=1,
+        useRealFFT2D:Bool=false
     ) throws {
         try Task.checkCancellation()
         try parameters.validate()
@@ -1263,6 +1329,21 @@ enum OriginalSourcePhysicalImage {
             }
             return rgb
         }
+        let canUsePrintLanes = activePrintDiffusion || preparedPaper != nil
+        @inline(__always)
+        func printPixelLanes(_ density: SIMD3<Double>) throws -> SIMD3<Double> {
+            if activePrintDiffusion {
+                return try engine.sourceSpatialPrintPhotonLanes(
+                    filmDensity: density, paperEV: parameters.paperEV, prepared: printPhotonConstants
+                )
+            } else if let preparedPaper {
+                return try engine.scanSourcePaperDensityLanes(
+                    preparedPaper.densityLanes(density), linear: scanLinear, xyz: scanXYZ
+                )
+            }
+            let out = try printPixel([density[0], density[1], density[2]], paperObserver: nil)
+            return SIMD3<Double>(out[0], out[1], out[2])
+        }
         if consumeExistingFilmDensity {
             phaseMemoryObserver?("film_density_cache_hit")
             phaseMemoryObserver?("full_optical_upstream_reused")
@@ -1318,21 +1399,40 @@ enum OriginalSourcePhysicalImage {
             guard autoScale.isFinite && autoScale>0 && cameraEVScale.isFinite && cameraEVScale>0 else {
                 throw Failure.invalid("原版源测光 RGB 倍率溢出")
             }
-            for p in 0..<(w*h) {
-                if p & 4095 == 0 { try Task.checkCancellation() }
-                let k=p*3
-                let rgb=[
-                    frame.rgb[k]*autoScale,
-                    frame.rgb[k+1]*autoScale,
-                    frame.rgb[k+2]*autoScale
-                ]
-                // Store the same pre-exposure input that the production
-                // photon conversion consumes, without recalculating it.
-                for c in 0..<3 { rgbPreObserved?[k+c]=rgb[c] }
-                let photons=try engine.sourceCameraRaw(
-                    encodedRGB:rgb,cameraEV:parameters.cameraEV,preparedCameraScale:cameraEVScale
-                )
-                for c in 0..<3 { frame.rgb[k+c]=photons[c] }
+            if rgbPreObserved == nil {
+                try frame.rgb.withUnsafeMutableBufferPointer { buf in
+                    let ptr = buf.baseAddress!
+                    for p in 0..<(w*h) {
+                        if p & 4095 == 0 { try Task.checkCancellation() }
+                        let k = p * 3
+                        let rgb = SIMD3<Double>(
+                            ptr[k] * autoScale,
+                            ptr[k + 1] * autoScale,
+                            ptr[k + 2] * autoScale
+                        )
+                        let photons = try engine.sourceCameraRawLanes(
+                            rgb, cameraEV: parameters.cameraEV, preparedCameraScale: cameraEVScale
+                        )
+                        ptr[k] = photons[0]; ptr[k + 1] = photons[1]; ptr[k + 2] = photons[2]
+                    }
+                }
+            } else {
+                for p in 0..<(w*h) {
+                    if p & 4095 == 0 { try Task.checkCancellation() }
+                    let k=p*3
+                    let rgb=[
+                        frame.rgb[k]*autoScale,
+                        frame.rgb[k+1]*autoScale,
+                        frame.rgb[k+2]*autoScale
+                    ]
+                    // Store the same pre-exposure input that the production
+                    // photon conversion consumes, without recalculating it.
+                    for c in 0..<3 { rgbPreObserved?[k+c]=rgb[c] }
+                    let photons=try engine.sourceCameraRaw(
+                        encodedRGB:rgb,cameraEV:parameters.cameraEV,preparedCameraScale:cameraEVScale
+                    )
+                    for c in 0..<3 { frame.rgb[k+c]=photons[c] }
+                }
             }
             if let rgbPreObserved {
                 stageDoubleObserver?("rgbPre",rgbPreObserved)
@@ -1356,9 +1456,15 @@ enum OriginalSourcePhysicalImage {
                     1000.0 / Double(max(w,h))
                 phaseMemoryObserver?("camera_diffusion_begin")
                 if compactOptics {
-                    try OriginalSourceDiffusion.applyCompactInPlace(
-                        &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:diffusion,
-                        fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                    if useRealFFT2D {
+                        try OriginalSourceDiffusion.applyCompactRealInPlace(
+                            &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:diffusion,
+                            fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                    } else {
+                        try OriginalSourceDiffusion.applyCompactInPlace(
+                            &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:diffusion,
+                            fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                    }
                 } else {
                     frame.rgb=try OriginalSourceDiffusion.apply(
                         frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:diffusion)
@@ -1428,13 +1534,59 @@ enum OriginalSourcePhysicalImage {
             }
             return (initial.rawLog,initialDensity,nil)
         }
+        @inline(__always)
+        func cameraPixelLanes(_ sample: SIMD3<Double>) throws -> (raw: SIMD3<Double>, inhibition: SIMD3<Double>?) {
+            let initial = try (parameters.cameraOptics.active || parameters.filmHalation.active)
+                ? engine.sourceSpatialInputFromCameraRawLanes(
+                    sample, filmingReferenceScale: parameters.cameraFilmingReferenceScale
+                )
+                : engine.sourceSpatialInputLanes(
+                    sample, cameraEV: parameters.cameraEV,
+                    preparedExposureMultiplier: preparedExposureMultiplier
+                )
+            let initialDensity = try dynamicDIR?.developLanes(
+                initial.rawLog, corrected: false
+            ) ?? initial.initialDensity
+            if dirOn {
+                let sourceInhibition: SIMD3<Double>
+                if let dynamicDIR {
+                    sourceInhibition = try dynamicDIR.inhibitorLanes(initialDensity)
+                } else {
+                    sourceInhibition = try Build84OriginalFilmDIR.inhibitorsLanes(
+                        density: initialDensity,
+                        maximum: source.densityMaximum,
+                        matrix: source.matrix,
+                        positive: source.positive
+                    )
+                }
+                return (initial.rawLog, sourceInhibition)
+            }
+            return (initial.rawLog, nil)
+        }
         if parallelCamera {
             phaseMemoryObserver?("parallel_camera_begin")
-            try OPTDeterministicPixels.apply(&frame.rgb,auxiliary:&inhibitors,
-                workers:hdWorkers) { _,sample in
-                    let result=try cameraPixel(sample)
-                    return (result.raw,result.inhibition)
+            try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &inhibitors,
+                workers: hdWorkers) { _, sample in
+                    let result = try cameraPixelLanes(sample)
+                    return (result.raw, result.inhibition)
                 }
+        } else if initialObserved == nil {
+            try frame.rgb.withUnsafeMutableBufferPointer { rb in
+                try inhibitors.withUnsafeMutableBufferPointer { ib in
+                    let rPtr = rb.baseAddress!
+                    let iPtr = ib.baseAddress
+                    for p in 0..<(w*h) {
+                        if p & 4095 == 0 { try Task.checkCancellation() }
+                        let k = p * 3
+                        let sample = SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2])
+                        let result = try cameraPixelLanes(sample)
+                        if let iPtr, let inh = result.inhibition {
+                            iPtr[k] = inh[0]; iPtr[k + 1] = inh[1]; iPtr[k + 2] = inh[2]
+                        }
+                        rPtr[k] = result.raw[0]; rPtr[k + 1] = result.raw[1]; rPtr[k + 2] = result.raw[2]
+                    }
+                }
+            }
         } else {
             var sample=[Double](repeating:0,count:3)
             for p in 0..<(w*h) {
@@ -1509,18 +1661,50 @@ enum OriginalSourcePhysicalImage {
                 ? density : printPixel(density,paperObserver:paperObserver)
             return (density,rgb)
         }
+        @inline(__always)
+        func correctedPixelLanes(_ corrected: SIMD3<Double>) throws -> SIMD3<Double> {
+            let density: SIMD3<Double>
+            if let dynamicDIR {
+                density = try dynamicDIR.developLanes(corrected, corrected: dirOn)
+            } else {
+                density = try dirOn
+                    ? engine.sourceSpatialDevelopCorrectedLogLanes(corrected)
+                    : engine.sourceSpatialDevelopInitialLogLanes(corrected)
+            }
+            if controlledFilmGrain || reuseKey != nil || parallelPrint {
+                return density
+            }
+            return try printPixelLanes(density)
+        }
         if parallelDevelop {
             phaseMemoryObserver?("parallel_develop_begin")
-            // diffused is read-only until the synchronous worker wave returns.
-            let field=diffused
-            var noAux=[Double]()
-            try OPTDeterministicPixels.apply(&frame.rgb,auxiliary:&noAux,
-                workers:hdWorkers) { p,sample in
-                    let k=p*3
-                    let corrected=(0..<3).map {c in sample[c]-(dirOn ? field[k+c] : 0.0)}
-                    let result=try correctedPixel(corrected,paperObserver:nil)
-                    return (result.rgb,nil)
+            let field = diffused
+            var noAux = [Double]()
+            try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &noAux,
+                workers: hdWorkers) { p, sample in
+                    let k = p * 3
+                    let corrected = dirOn
+                        ? SIMD3<Double>(sample[0] - field[k], sample[1] - field[k + 1], sample[2] - field[k + 2])
+                        : sample
+                    return (try correctedPixelLanes(corrected), nil)
                 }
+        } else if stageDoubleObserver == nil && (controlledFilmGrain || reuseKey != nil || parallelPrint || canUsePrintLanes) {
+            try frame.rgb.withUnsafeMutableBufferPointer { rb in
+                try diffused.withUnsafeBufferPointer { db in
+                    let rPtr = rb.baseAddress!
+                    let dPtr = db.baseAddress
+                    for p in 0..<(w*h) {
+                        if p & 4095 == 0 { try Task.checkCancellation() }
+                        let k = p * 3
+                        let sample = SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2])
+                        let corrected = (dirOn && dPtr != nil)
+                            ? SIMD3<Double>(sample[0] - dPtr![k], sample[1] - dPtr![k + 1], sample[2] - dPtr![k + 2])
+                            : sample
+                        let out = try correctedPixelLanes(corrected)
+                        rPtr[k] = out[0]; rPtr[k + 1] = out[1]; rPtr[k + 2] = out[2]
+                    }
+                }
+            }
         } else {
             var corrected=[Double](repeating:0,count:3)
             for p in 0..<(w*h) {
@@ -1620,11 +1804,21 @@ enum OriginalSourcePhysicalImage {
             // deterministic density-to-paper/scanner mapping is parallel.
             if parallelPrint {
                 phaseMemoryObserver?("parallel_grain_print_begin")
-                var noAux=[Double]()
-                try OPTDeterministicPixels.apply(&frame.rgb,auxiliary:&noAux,
-                    workers:parameters.deterministicPixelWorkers) { _,density in
-                        (try printPixel(density,paperObserver:nil),nil)
+                var noAux = [Double]()
+                try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &noAux,
+                    workers: parameters.deterministicPixelWorkers) { _, density in
+                        (try printPixelLanes(density), nil)
                     }
+            } else if stageDoubleObserver == nil && canUsePrintLanes {
+                try frame.rgb.withUnsafeMutableBufferPointer { rb in
+                    let rPtr = rb.baseAddress!
+                    for p in 0..<(w*h) {
+                        if p & 4095 == 0 { try Task.checkCancellation() }
+                        let k = p * 3
+                        let printed = try printPixelLanes(SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2]))
+                        rPtr[k] = printed[0]; rPtr[k + 1] = printed[1]; rPtr[k + 2] = printed[2]
+                    }
+                }
             } else {
                 var density=[Double](repeating:0,count:3)
                 for p in 0..<(w*h) {
@@ -1646,9 +1840,15 @@ enum OriginalSourcePhysicalImage {
             // The original source applies the PSF here, before paper CDF.
             phaseMemoryObserver?("paper_diffusion_begin")
             if compactOptics {
-                try OriginalSourceDiffusion.applyCompactInPlace(
-                    &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:parameters.printDiffusion,
-                    fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                if useRealFFT2D {
+                    try OriginalSourceDiffusion.applyCompactRealInPlace(
+                        &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:parameters.printDiffusion,
+                        fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                } else {
+                    try OriginalSourceDiffusion.applyCompactInPlace(
+                        &frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:parameters.printDiffusion,
+                        fftWorkers:diffusionFFTWorkers,reuseIdenticalKernelRows:reuseIdenticalDiffusionKernelRows)
+                }
             } else {
                 frame.rgb=try OriginalSourceDiffusion.apply(
                     frame.rgb,width:w,height:h,pixelUM:pixelUM,settings:parameters.printDiffusion)
@@ -1665,14 +1865,31 @@ enum OriginalSourcePhysicalImage {
                     paperStageObserver:paperObserver
                 )
             }
-            if parallelPrint || postDiffusionScanWorkers>1 {
-                phaseMemoryObserver?(postDiffusionScanWorkers>1
+            let postDiffLinear = parameters.scannerOptics.active || !parameters.sourceOutputCCTFEncoding
+            let postDiffXYZ = controlledScannerGlare || parameters.sourceOutputGamut != nil
+            if parallelPrint || postDiffusionScanWorkers > 1 {
+                phaseMemoryObserver?(postDiffusionScanWorkers > 1
                     ? "parallel_post_diffusion_scan_begin" : "parallel_paper_scan_begin")
-                var noAux=[Double]()
-                try OPTDeterministicPixels.apply(&frame.rgb,auxiliary:&noAux,
-                    workers:postDiffusionScanWorkers>1 ? postDiffusionScanWorkers : parameters.deterministicPixelWorkers) { _,photons in
-                        (try printedPhotonPixel(photons,paperObserver:nil),nil)
+                var noAux = [Double]()
+                try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &noAux,
+                    workers: postDiffusionScanWorkers > 1 ? postDiffusionScanWorkers : parameters.deterministicPixelWorkers) { _, photons in
+                        (try engine.sourceSpatialScanPrintedPhotonLanes(
+                            photons, sourceLinearOutput: postDiffLinear, sourceXYZOutput: postDiffXYZ
+                        ), nil)
                     }
+            } else if stageDoubleObserver == nil {
+                try frame.rgb.withUnsafeMutableBufferPointer { rb in
+                    let rPtr = rb.baseAddress!
+                    for p in 0..<(w*h) {
+                        if p & 4095 == 0 { try Task.checkCancellation() }
+                        let k = p * 3
+                        let output = try engine.sourceSpatialScanPrintedPhotonLanes(
+                            SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2]),
+                            sourceLinearOutput: postDiffLinear, sourceXYZOutput: postDiffXYZ
+                        )
+                        rPtr[k] = output[0]; rPtr[k + 1] = output[1]; rPtr[k + 2] = output[2]
+                    }
+                }
             } else {
                 for p in 0..<(w*h) {
                     if p & 4095 == 0 {try Task.checkCancellation()}
@@ -1765,12 +1982,15 @@ enum OriginalSourcePhysicalImage {
             // 3x3 pass BEFORE its CCTF, even for same-colourspace RGB.
             // Do this over the entire LINEAR scan output only after all
             // scanner optics, never per channel on a single scalar.
-            for p in 0..<(w*h) {
-                let k=p*3
-                let encoded=OriginalScannerMath.sourceCCTFEncoding(
-                    [frame.rgb[k],frame.rgb[k+1],frame.rgb[k+2]]
-                )
-                for ch in 0..<3 {frame.rgb[k+ch]=encoded[ch]}
+            frame.rgb.withUnsafeMutableBufferPointer { rb in
+                let rPtr = rb.baseAddress!
+                for p in 0..<(w*h) {
+                    let k = p * 3
+                    let encoded = OriginalScannerMath.sourceCCTFEncodingLanes(
+                        SIMD3<Double>(rPtr[k], rPtr[k + 1], rPtr[k + 2])
+                    )
+                    rPtr[k] = encoded[0]; rPtr[k + 1] = encoded[1]; rPtr[k + 2] = encoded[2]
+                }
             }
         }
         phaseMemoryObserver?("scanner_output_ready")

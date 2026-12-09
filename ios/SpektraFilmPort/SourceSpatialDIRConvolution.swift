@@ -215,6 +215,125 @@ enum SourceSpatialDIRConvolution {
     /// Uses original source pass order (FIR: vertical then horizontal;
     /// YVV: horizontal then vertical), reflect boundaries and filter
     /// accumulation order. Channel processing changes only loop grouping.
+    /// Bit-exact multi-threaded 1-channel reflect FIR / Young-van Vliet pass.
+    /// Zero extra full-frame allocation: rows (FIR + YVV horizontal) and columns
+    /// (YVV vertical) are completely independent and preserve exact scalar order.
+    private static func runGaussianChannelParallel(
+        input: UnsafePointer<Double>,
+        intermediate: UnsafeMutablePointer<Double>,
+        filtered: UnsafeMutablePointer<Double>,
+        width: Int, height: Int, channel: Int, sigma: Double
+    ) {
+        let pixels = width * height
+        let workers = pixels >= 65_536 ? max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)) : 1
+
+        @inline(__always)
+        func parallelRange(_ count: Int, _ body: (Int, Int) -> Void) {
+            if workers > 1 && count > 1 {
+                let active = min(workers, count)
+                DispatchQueue.concurrentPerform(iterations: active) { w in
+                    body(count * w / active, count * (w + 1) / active)
+                }
+            } else {
+                body(0, count)
+            }
+        }
+
+        if sigma <= 0 {
+            parallelRange(height) { y0, y1 in
+                for y in y0..<y1 {
+                    let rowBase = y * width
+                    let srcRow = input + rowBase * 3 + channel
+                    let dstRow = filtered + rowBase
+                    for x in 0..<width { dstRow[x] = srcRow[x * 3] }
+                }
+            }
+            return
+        }
+
+        if sigma < 3.0 {
+            let kernel = weights(sigma)
+            let radius = (kernel.count - 1) / 2
+            kernel.withUnsafeBufferPointer { kp in
+                let kPtr = kp.baseAddress!
+                // Vertical pass: each row y writes disjoint intermediate[y*width ..< (y+1)*width]
+                parallelRange(height) { y0, y1 in
+                    for y in y0..<y1 {
+                        let row = intermediate + y * width
+                        for x in 0..<width { row[x] = 0.0 }
+                        for k in -radius...radius {
+                            let sample = input + reflect(y + k, height) * width * 3 + channel
+                            let w = kPtr[k + radius]
+                            for x in 0..<width { row[x] += sample[x * 3] * w }
+                        }
+                    }
+                }
+                // Horizontal pass: each row y reads intermediate[y*width...] and writes filtered[y*width...]
+                let start = min(radius, width), end = max(start, width - radius)
+                parallelRange(height) { y0, y1 in
+                    for y in y0..<y1 {
+                        let row = intermediate + y * width
+                        let out = filtered + y * width
+                        for x in 0..<width {
+                            var sum = 0.0
+                            if x >= start && x < end {
+                                for k in -radius...radius { sum += row[x + k] * kPtr[k + radius] }
+                            } else {
+                                for k in -radius...radius { sum += row[reflect(x + k, width)] * kPtr[k + radius] }
+                            }
+                            out[x] = sum
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Young-van Vliet causal + anti-causal IIR (exact same coefficients & replicated-edge init)
+        let (B, B1, B2, B3) = yvvCoefficients(sigma: sigma)
+        parallelRange(height) { y0, y1 in
+            for y in y0..<y1 {
+                let rowBase = y * width
+                var s1 = input[rowBase * 3 + channel]
+                var s2 = s1, s3 = s1
+                for x in 0..<width {
+                    let p = rowBase + x
+                    let v=B*input[p*3+channel]+B1*s1+B2*s2+B3*s3
+                    intermediate[p] = v
+                    s3 = s2; s2 = s1; s1 = v
+                }
+                let last = rowBase + width - 1
+                s1 = intermediate[last]; s2 = s1; s3 = s1
+                for x in stride(from: width - 1, through: 0, by: -1) {
+                    let p = rowBase + x
+                    let v = B * intermediate[p] + B1 * s1 + B2 * s2 + B3 * s3
+                    intermediate[p] = v
+                    s3 = s2; s2 = s1; s1 = v
+                }
+            }
+        }
+        parallelRange(width) { x0, x1 in
+            for x in x0..<x1 {
+                var s1 = intermediate[x]
+                var s2 = s1, s3 = s1
+                for y in 0..<height {
+                    let p = y * width + x
+                    let v = B * intermediate[p] + B1 * s1 + B2 * s2 + B3 * s3
+                    filtered[p] = v
+                    s3 = s2; s2 = s1; s1 = v
+                }
+                let last = (height - 1) * width + x
+                s1 = filtered[last]; s2 = s1; s3 = s1
+                for y in stride(from: height - 1, through: 0, by: -1) {
+                    let p = y * width + x
+                    let v = B * filtered[p] + B1 * s1 + B2 * s2 + B3 * s3
+                    filtered[p] = v
+                    s3 = s2; s2 = s1; s1 = v
+                }
+            }
+        }
+    }
+
     static func diffuseMemoryBounded(
         _ input:[Double], width:Int,height:Int,
         coreSigma:Double,tailSigma:Double,tailWeight:Double,
@@ -245,71 +364,17 @@ enum SourceSpatialDIRConvolution {
                 }
                 return
             }
-            if sigma < 3.0 {
-                // Original fast_gaussian_filter.py: reflect FIR in vertical,
-                // then horizontal order, Gaussian truncated to 3 sigma.
-                let kernel=weights(sigma)
-                let radius=(kernel.count-1)/2
-                for y in 0..<height {
-                    for x in 0..<width {
-                        var sum=0.0
-                        for k in -radius...radius {
-                            let yy=reflect(y+k,height)
-                            sum+=input[(yy*width+x)*3+channel] *
-                                kernel[k+radius]
-                        }
-                        intermediate[y*width+x]=sum
+            input.withUnsafeBufferPointer { sp in
+                intermediate.withUnsafeMutableBufferPointer { ip in
+                    filtered.withUnsafeMutableBufferPointer { fp in
+                        Self.runGaussianChannelParallel(
+                            input: sp.baseAddress!,
+                            intermediate: ip.baseAddress!,
+                            filtered: fp.baseAddress!,
+                            width: width, height: height,
+                            channel: channel, sigma: sigma
+                        )
                     }
-                }
-                for y in 0..<height {
-                    for x in 0..<width {
-                        var sum=0.0
-                        for k in -radius...radius {
-                            let xx=reflect(x+k,width)
-                            sum+=intermediate[y*width+xx]*kernel[k+radius]
-                        }
-                        filtered[y*width+x]=sum
-                    }
-                }
-                return
-            }
-            // Same Young-van Vliet B/B1/B2/B3 source Double coefficients
-            // and replicated-edge initial states as the original yvv().
-            let (B,B1,B2,B3)=yvvCoefficients(sigma:sigma)
-            for y in 0..<height {
-                var s1=input[(y*width)*3+channel]
-                var s2=s1,s3=s1
-                for x in 0..<width {
-                    let p=y*width+x
-                    let v=B*input[p*3+channel]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=y*width+width-1
-                s1=intermediate[last];s2=s1;s3=s1
-                for x in stride(from:width-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    intermediate[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-            }
-            for x in 0..<width {
-                var s1=intermediate[x]
-                var s2=s1,s3=s1
-                for y in 0..<height {
-                    let p=y*width+x
-                    let v=B*intermediate[p]+B1*s1+B2*s2+B3*s3
-                    filtered[p]=v
-                    s3=s2;s2=s1;s1=v
-                }
-                let last=(height-1)*width+x
-                s1=filtered[last];s2=s1;s3=s1
-                for y in stride(from:height-1,through:0,by:-1) {
-                    let p=y*width+x
-                    let v=B*filtered[p]+B1*s1+B2*s2+B3*s3
-                    filtered[p]=v
-                    s3=s2;s2=s1;s1=v
                 }
             }
         }
@@ -387,88 +452,16 @@ enum SourceSpatialDIRConvolution {
                 }
                 return
             }
-            if sigma < 3.0 {
-                // Original fast_gaussian_filter.py: reflect FIR in vertical,
-                // then horizontal order, Gaussian truncated to 3 sigma.
-                let kernel=weights(sigma)
-                let radius=(kernel.count-1)/2
-                input.withUnsafeBufferPointer { source in
-                    intermediate.withUnsafeMutableBufferPointer { target in
-                        let src=source.baseAddress!,dst=target.baseAddress!
-                        for y in 0..<height {
-                            let row=dst+y*width
-                            for x in 0..<width {row[x]=0.0}
-                            for k in -radius...radius {
-                                let sample=src+reflect(y+k,height)*width*3+channel
-                                let weight=kernel[k+radius]
-                                for x in 0..<width {row[x]+=sample[x*3]*weight}
-                            }
-                        }
-                    }
-                }
-                intermediate.withUnsafeBufferPointer { source in
-                    filtered.withUnsafeMutableBufferPointer { target in
-                        let src=source.baseAddress!,dst=target.baseAddress!
-                        let start=min(radius,width),end=max(start,width-radius)
-                        for y in 0..<height {
-                            let row=src+y*width,out=dst+y*width
-                            for x in 0..<width {
-                                var sum=0.0
-                                if x>=start && x<end {
-                                    for k in -radius...radius {sum+=row[x+k]*kernel[k+radius]}
-                                } else {
-                                    for k in -radius...radius {sum+=row[reflect(x+k,width)]*kernel[k+radius]}
-                                }
-                                out[x]=sum
-                            }
-                        }
-                    }
-                }
-                return
-            }
-            // Same Young-van Vliet B/B1/B2/B3 source Double coefficients
-            // and replicated-edge initial states as the original yvv().
-            let (B,B1,B2,B3)=yvvCoefficients(sigma:sigma)
-            input.withUnsafeBufferPointer { source in
-                intermediate.withUnsafeMutableBufferPointer { scratch in
-                    filtered.withUnsafeMutableBufferPointer { target in
-                        let src=source.baseAddress!,tmp=scratch.baseAddress!,dst=target.baseAddress!
-                        for y in 0..<height {
-                            var s1=src[(y*width)*3+channel]
-                            var s2=s1,s3=s1
-                            for x in 0..<width {
-                                let p=y*width+x
-                                let v=B*src[p*3+channel]+B1*s1+B2*s2+B3*s3
-                                tmp[p]=v
-                                s3=s2;s2=s1;s1=v
-                            }
-                            let last=y*width+width-1
-                            s1=tmp[last];s2=s1;s3=s1
-                            for x in stride(from:width-1,through:0,by:-1) {
-                                let p=y*width+x
-                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
-                                tmp[p]=v
-                                s3=s2;s2=s1;s1=v
-                            }
-                        }
-                        for x in 0..<width {
-                            var s1=tmp[x]
-                            var s2=s1,s3=s1
-                            for y in 0..<height {
-                                let p=y*width+x
-                                let v=B*tmp[p]+B1*s1+B2*s2+B3*s3
-                                dst[p]=v
-                                s3=s2;s2=s1;s1=v
-                            }
-                            let last=(height-1)*width+x
-                            s1=dst[last];s2=s1;s3=s1
-                            for y in stride(from:height-1,through:0,by:-1) {
-                                let p=y*width+x
-                                let v=B*dst[p]+B1*s1+B2*s2+B3*s3
-                                dst[p]=v
-                                s3=s2;s2=s1;s1=v
-                            }
-                        }
+            input.withUnsafeBufferPointer { sp in
+                intermediate.withUnsafeMutableBufferPointer { ip in
+                    filtered.withUnsafeMutableBufferPointer { fp in
+                        Self.runGaussianChannelParallel(
+                            input: sp.baseAddress!,
+                            intermediate: ip.baseAddress!,
+                            filtered: fp.baseAddress!,
+                            width: width, height: height,
+                            channel: channel, sigma: sigma
+                        )
                     }
                 }
             }

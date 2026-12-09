@@ -1730,6 +1730,20 @@ struct SpectralPhysics {
             }
             return [develop(logE[0],0),develop(logE[1],1),develop(logE[2],2)]
         }
+
+        @inline(__always)
+        func densityLanes(_ cmy: SIMD3<Double>) throws -> SIMD3<Double> {
+            guard cmy[0].isFinite, cmy[1].isFinite, cmy[2].isFinite else {
+                throw PhysicsError.invalid("原版相纸输入密度无效")
+            }
+            let raw = spectral.evaluateLanes(cmy, clampDensity: false, scan: false)
+            let logE = OPTSourceOpticalTriplets.paperLogPrepared(
+                raw, divisor: divisor, preflash: preflash, exposure: exposure)
+            guard logE[0].isFinite, logE[1].isFinite, logE[2].isFinite else {
+                throw PhysicsError.invalid("原版相纸曝光非有限")
+            }
+            return SIMD3<Double>(develop(logE[0], 0), develop(logE[1], 1), develop(logE[2], 2))
+        }
         @inline(__always)
         private func develop(_ x:Double,_ c:Int)->Double {
             let axis=curve.logExposure,ys=curve.channels[c]
@@ -1778,6 +1792,79 @@ struct SpectralPhysics {
             throw PhysicsError.invalid("原版相纸密度扫描输出无效")
         }
         return result
+    }
+
+    @inline(__always)
+    func scanSourcePaperDensityLanes(
+        _ density: SIMD3<Double>, linear: Bool, xyz: Bool
+    ) throws -> SIMD3&lt;Double&gt; {
+        guard !isPositive, useOriginalPrintOptics, useOriginalScanner,
+              density[0].isFinite, density[1].isFinite, density[2].isFinite else {
+            throw PhysicsError.invalid("原版相纸密度扫描输入无效")
+        }
+        let result = scanDevelopedSubstrateDensityLanes(
+            density, substrate: paper,
+            sourceLinearOutput: linear, sourceXYZOutput: xyz
+        )
+        guard result[0].isFinite, result[1].isFinite, result[2].isFinite else {
+            throw PhysicsError.invalid("原版相纸密度扫描输出无效")
+        }
+        return result
+    }
+
+    @inline(__always)
+    private func scanDevelopedSubstrateDensityLanes(
+        _ resultDensity: SIMD3<Double>, substrate: Profile,
+        sourceLinearOutput: Bool = false,
+        sourceXYZOutput: Bool = false
+    ) -> SIMD3&lt;Double&gt; {
+        if useOriginalScanner {
+            let sum = preparedScanSum.evaluateLanes(
+                resultDensity, clampDensity: false, scan: true)
+            var xyz = OPTSourceOpticalTriplets.finishXYZ(
+                sum, normalization: viewingNormalization,
+                sourceLogEpsilon: sourceOriginalXYZLogEpsilon)
+            if let reference = sourceReferencePrepared {
+                let corrected = reference.correctXYZAfterValidatedSpectralScan(
+                    [xyz[0], xyz[1], xyz[2]])
+                xyz = SIMD3<Double>(corrected[0], corrected[1], corrected[2])
+            } else if useReferenceBlackWhite {
+                xyz = OriginalScannerMath.correctBlackWhiteXYZLanes(
+                    xyz,
+                    yBlack: correctedReferenceBlack ?? scannedReferenceYBlack,
+                    yWhite: correctedReferenceWhite ?? scannedReferenceYWhite
+                )
+            }
+            if sourceXYZOutput { return xyz }
+            let linear = OriginalScannerMath.linearSRGBLanes(
+                xyz: xyz, viewing: viewingStock
+            )
+            let compressed: SIMD3<Double>
+            if defaultCAM16Gamut {
+                let c = OriginalCAM16Gamut.compress([linear[0], linear[1], linear[2]])
+                compressed = SIMD3<Double>(c[0], c[1], c[2])
+            } else {
+                compressed = OriginalScannerMath.compressACESRGCLanes(linear)
+            }
+            if sourceLinearOutput { return compressed }
+            if sourceOriginalXYZLogEpsilon {
+                return OriginalScannerMath.sourceCCTFEncodingLanes(compressed)
+            }
+            return SIMD3<Double>(
+                OriginalScannerMath.encodeSRGB(Self.clamp(compressed[0])),
+                OriginalScannerMath.encodeSRGB(Self.clamp(compressed[1])),
+                OriginalScannerMath.encodeSRGB(Self.clamp(compressed[2]))
+            )
+        }
+        let linOutput = Self.scanLinear(
+            [resultDensity[0], resultDensity[1], resultDensity[2]],
+            paper: substrate, weights: scanWeights, mediaWhite: mediaWhiteXYZ
+        )
+        return SIMD3<Double>(
+            Self.encodeSRGB(Self.clamp(linOutput[0] * (0.184 / neutralOutputRGB[0]))),
+            Self.encodeSRGB(Self.clamp(linOutput[1] * (0.184 / neutralOutputRGB[1]))),
+            Self.encodeSRGB(Self.clamp(linOutput[2] * (0.184 / neutralOutputRGB[2])))
+        )
     }
 
     func scanFilmDensity(_ filmDensity: [Double], paperEV: Double,
@@ -2297,6 +2384,218 @@ struct SpectralPhysics {
     /// Uses the EXACT scanFilmDensity printing path; only the return
     /// boundary changes. In source physical mode B/W reference and CAM16
     /// LUT are explicitly forbidden rather than silently approximated.
+
+    // MARK: - Zero-allocation SIMD3&lt;Double&gt; production hot-path methods (bit-exact)
+
+    @inline(__always)
+    func sourceCameraRawLanes(
+        _ encodedRGB: SIMD3<Double>, cameraEV: Double, preparedCameraScale: Double? = nil
+    ) throws -> SIMD3&lt;Double&gt; {
+        guard encodedRGB[0].isFinite, encodedRGB[1].isFinite, encodedRGB[2].isFinite,
+              cameraEV.isFinite && abs(cameraEV) <= 4 else {
+            throw PhysicsError.invalid("原版自动测光后的相机 RGB 或曝光无效")
+        }
+        let linear: SIMD3<Double>
+        switch cameraInputColorSpace {
+        case .sRGB:
+            linear = SIMD3<Double>(
+                Self.decodeSRGB(encodedRGB[0]),
+                Self.decodeSRGB(encodedRGB[1]),
+                Self.decodeSRGB(encodedRGB[2])
+            )
+        case .proPhotoLinear, .acesLinear:
+            linear = encodedRGB
+        }
+        let raw: SIMD3<Double>
+        switch cameraRawMethod {
+        case .hanatos2025:
+            raw = hanatos.rawLanes(linear)
+        case .mallett2019:
+            let m = sourceMallettRaw(linearRGB: [linear[0], linear[1], linear[2]])
+            raw = SIMD3<Double>(m[0], m[1], m[2])
+        }
+        let scale: Double
+        if let prepared = preparedCameraScale {
+            guard prepared.isFinite, prepared > 0,
+                  raw[0].isFinite, raw[1].isFinite, raw[2].isFinite else {
+                throw PhysicsError.invalid("原版预计算相机倍率无效")
+            }
+            scale = prepared
+        } else {
+            scale = pow(2.0, cameraEV)
+            guard scale.isFinite, scale > 0,
+                  raw[0].isFinite, raw[1].isFinite, raw[2].isFinite else {
+                throw PhysicsError.invalid("原版相机 Hanatos 光子输出非有限")
+            }
+        }
+        let irradiance = SIMD3<Double>(raw[0] * scale, raw[1] * scale, raw[2] * scale)
+        guard irradiance[0].isFinite, irradiance[1].isFinite, irradiance[2].isFinite else {
+            throw PhysicsError.invalid("原版相机 Hanatos 光子输出非有限")
+        }
+        return irradiance
+    }
+
+    @inline(__always)
+    func sourceSpatialInputFromCameraRawLanes(
+        _ raw: SIMD3<Double>, filmingReferenceScale: Double = 1.0
+    ) throws -> (rawLog: SIMD3&lt;Double&gt;, initialDensity: SIMD3&lt;Double&gt;) {
+        guard raw[0].isFinite, raw[1].isFinite, raw[2].isFinite else {
+            throw PhysicsError.invalid("原版相机镜头后曝光数据无效")
+        }
+        let refScale = filmingReferenceScale * sourceFilmingExposureFactor
+        guard refScale.isFinite, refScale >= 0 else {
+            throw PhysicsError.invalid("Build83 原版 RAW film reference 参数无效")
+        }
+        let a0 = raw[0] * refScale, a1 = raw[1] * refScale, a2 = raw[2] * refScale
+        guard a0.isFinite, a1.isFinite, a2.isFinite else {
+            throw PhysicsError.invalid("Build83 source RAW reference photons overflow")
+        }
+        let l0 = log10(max(a0, 0.0) + 1e-10)
+        let l1 = log10(max(a1, 0.0) + 1e-10)
+        let l2 = log10(max(a2, 0.0) + 1e-10)
+        guard l0.isFinite, l1.isFinite, l2.isFinite else {
+            throw PhysicsError.invalid("Build83 source log10 photons nonfinite")
+        }
+        let d0 = film.curve(l0, channel: 0)
+        let d1 = film.curve(l1, channel: 1)
+        let d2 = film.curve(l2, channel: 2)
+        guard d0.isFinite, d1.isFinite, d2.isFinite else {
+            throw PhysicsError.invalid("原版镜头后 H-D 出现 Inf/NaN")
+        }
+        return (SIMD3<Double>(l0, l1, l2), SIMD3<Double>(d0, d1, d2))
+    }
+
+    @inline(__always)
+    func sourceSpatialInputLanes(
+        _ encodedRGB: SIMD3<Double>, cameraEV: Double,
+        preparedExposureMultiplier: Double? = nil
+    ) throws -> (rawLog: SIMD3&lt;Double&gt;, initialDensity: SIMD3&lt;Double&gt;) {
+        guard encodedRGB[0].isFinite, encodedRGB[1].isFinite, encodedRGB[2].isFinite,
+              cameraEV.isFinite && abs(cameraEV) <= 4 else {
+            throw PhysicsError.invalid("源逐像素 Hanatos 输入或曝光无效")
+        }
+        let linear: SIMD3<Double>
+        switch cameraInputColorSpace {
+        case .sRGB:
+            linear = SIMD3<Double>(
+                Self.decodeSRGB(encodedRGB[0]),
+                Self.decodeSRGB(encodedRGB[1]),
+                Self.decodeSRGB(encodedRGB[2])
+            )
+        case .proPhotoLinear, .acesLinear:
+            linear = encodedRGB
+        }
+        let raw: SIMD3<Double>
+        switch cameraRawMethod {
+        case .hanatos2025:
+            raw = hanatos.rawLanes(linear)
+        case .mallett2019:
+            let m = sourceMallettRaw(linearRGB: [linear[0], linear[1], linear[2]])
+            raw = SIMD3<Double>(m[0], m[1], m[2])
+        }
+        guard raw[0].isFinite, raw[1].isFinite, raw[2].isFinite else {
+            throw PhysicsError.invalid("原版相机光谱重建响应非有限")
+        }
+        let multiplier = preparedExposureMultiplier ?? pow(2.0, cameraEV + sourceFilmingExposureEVOffset)
+        let l0 = log10(max(0, raw[0] * multiplier) + 1e-10)
+        let l1 = log10(max(0, raw[1] * multiplier) + 1e-10)
+        let l2 = log10(max(0, raw[2] * multiplier) + 1e-10)
+        let d0 = film.curve(l0, channel: 0)
+        let d1 = film.curve(l1, channel: 1)
+        let d2 = film.curve(l2, channel: 2)
+        guard l0.isFinite, l1.isFinite, l2.isFinite,
+              d0.isFinite, d1.isFinite, d2.isFinite else {
+            throw PhysicsError.invalid("源胶片 H-D 输入或输出非有限")
+        }
+        return (SIMD3<Double>(l0, l1, l2), SIMD3<Double>(d0, d1, d2))
+    }
+
+    @inline(__always)
+    func sourceSpatialDevelopInitialLogLanes(_ logRaw: SIMD3&lt;Double&gt;) throws -> SIMD3&lt;Double&gt; {
+        guard logRaw[0].isFinite, logRaw[1].isFinite, logRaw[2].isFinite else {
+            throw PhysicsError.invalid("原版非 DIR H-D 曝光无效")
+        }
+        let d0 = film.curve(logRaw[0], channel: 0)
+        let d1 = film.curve(logRaw[1], channel: 1)
+        let d2 = film.curve(logRaw[2], channel: 2)
+        guard d0.isFinite, d1.isFinite, d2.isFinite else {
+            throw PhysicsError.invalid("原版非 DIR H-D 输出非有限")
+        }
+        return SIMD3<Double>(d0, d1, d2)
+    }
+
+    @inline(__always)
+    func sourceSpatialDevelopCorrectedLogLanes(_ logRaw: SIMD3&lt;Double&gt;) throws -> SIMD3&lt;Double&gt; {
+        guard logRaw[0].isFinite, logRaw[1].isFinite, logRaw[2].isFinite,
+              film.dirCorrectedCurves.count == 768 else {
+            throw PhysicsError.invalid("原版校正前 H-D 曲线或 DIR 曝光缺失")
+        }
+        let d0 = film.curve(logRaw[0], channel: 0, correctedBeforeDIR: true)
+        let d1 = film.curve(logRaw[1], channel: 1, correctedBeforeDIR: true)
+        let d2 = film.curve(logRaw[2], channel: 2, correctedBeforeDIR: true)
+        guard d0.isFinite, d1.isFinite, d2.isFinite else {
+            throw PhysicsError.invalid("原版校正前 H-D 产生非有限密度")
+        }
+        return SIMD3<Double>(d0, d1, d2)
+    }
+
+    @inline(__always)
+    func sourceSpatialPrintPhotonLanes(
+        filmDensity: SIMD3<Double>, paperEV: Double,
+        prepared: PreparedPrintPhotonConstants? = nil
+    ) throws -> SIMD3&lt;Double&gt; {
+        guard !isPositive, useOriginalPrintOptics,
+              filmDensity[0].isFinite, filmDensity[1].isFinite, filmDensity[2].isFinite,
+              paperEV.isFinite, abs(paperEV) <= 4,
+              sourcePaperHDCurve != nil else {
+            throw PhysicsError.invalid(
+                "原版放大机扩散只能接入负片→原版光学印相→相纸 H-D 链，禁止近似")
+        }
+        let raw = preparedPrintSum.evaluateLanes(
+            filmDensity, clampDensity: false, scan: false)
+        let constants = prepared ?? prepareSourcePrintPhotonConstants(paperEV: paperEV)
+        let sourceLog = OPTSourceOpticalTriplets.paperLogPrepared(
+            raw, divisor: constants.divisor,
+            preflash: constants.preflash, exposure: constants.exposure)
+        let i0 = pow(10.0, sourceLog[0])
+        let i1 = pow(10.0, sourceLog[1])
+        let i2 = pow(10.0, sourceLog[2])
+        guard i0.isFinite && i0 >= 0, i1.isFinite && i1 >= 0, i2.isFinite && i2 >= 0 else {
+            throw PhysicsError.invalid("原版相纸曝光之前光谱 RAW 非有限")
+        }
+        return SIMD3<Double>(i0, i1, i2)
+    }
+
+    @inline(__always)
+    func sourceSpatialScanPrintedPhotonLanes(
+        _ photon: SIMD3<Double>, sourceLinearOutput: Bool = false,
+        sourceXYZOutput: Bool = false
+    ) throws -> SIMD3&lt;Double&gt; {
+        guard !isPositive, useOriginalPrintOptics,
+              let sourcePaperHDCurve,
+              photon[0].isFinite, photon[1].isFinite, photon[2].isFinite else {
+            throw PhysicsError.invalid("原版放大机扩散后相纸光子或 H-D 无效")
+        }
+        let l0 = log10(max(0, photon[0]) + 1e-10)
+        let l1 = log10(max(0, photon[1]) + 1e-10)
+        let l2 = log10(max(0, photon[2]) + 1e-10)
+        let d0 = sourcePaperHDCurve.density(l0, channel: 0)
+        let d1 = sourcePaperHDCurve.density(l1, channel: 1)
+        let d2 = sourcePaperHDCurve.density(l2, channel: 2)
+        guard d0.isFinite, d1.isFinite, d2.isFinite else {
+            throw PhysicsError.invalid("原版印相扩散后相纸 H-D 非有限")
+        }
+        let output = scanDevelopedSubstrateDensityLanes(
+            SIMD3<Double>(d0, d1, d2), substrate: paper,
+            sourceLinearOutput: sourceLinearOutput,
+            sourceXYZOutput: sourceXYZOutput
+        )
+        guard output[0].isFinite, output[1].isFinite, output[2].isFinite else {
+            throw PhysicsError.invalid("原版印相扩散扫描输出非法")
+        }
+        return output
+    }
+
     func sourceSpatialScanXYZ(
         filmDensity:[Double],paperEV:Double,
         paperStageObserver: (([Double], [Double]) -> Void)? = nil

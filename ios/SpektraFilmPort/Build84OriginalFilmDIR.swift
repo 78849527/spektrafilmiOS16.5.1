@@ -253,6 +253,31 @@ enum Build84OriginalFilmDIR {
         return result
     }
 
+
+    @inline(__always)
+    static func inhibitorsLanes(
+        density: SIMD3<Double>, maximum: [Double], matrix: [Double],
+        positive: Bool, highExposureShift: Double = 0
+    ) throws -> SIMD3&lt;Double&gt; {
+        guard density[0].isFinite, density[1].isFinite, density[2].isFinite,
+              maximum.count == 3, matrix.count == 9,
+              maximum[0].isFinite, maximum[1].isFinite, maximum[2].isFinite,
+              highExposureShift.isFinite else {
+            throw Failure.invalid("Build84 原版 DIR 银密度或矩阵无效")
+        }
+        var sum = SIMD3<Double>(repeating: 0.0)
+        for donor in 0..<3 {
+            let original = positive ? maximum[donor] - density[donor] : density[donor]
+            let silver = original + highExposureShift * original * original
+            let k = donor * 3
+            sum = sum + silver * SIMD3<Double>(matrix[k], matrix[k + 1], matrix[k + 2])
+        }
+        guard sum[0].isFinite, sum[1].isFinite, sum[2].isFinite else {
+            throw Failure.invalid("Build84 原版 DIR 抑制量溢出")
+        }
+        return sum
+    }
+
     /// Full source DirCouplersParams plus FilmRenderingParams gamma. Off by
     /// default in the production image pipeline; opt-in is explicit.
     struct RuntimeSettings {
@@ -318,6 +343,37 @@ enum Build84OriginalFilmDIR {
                 density:initialDensity,maximum:maximum,matrix:matrix,
                 positive:positive,
                 highExposureShift:settings.highExposureShift
+            )
+        }
+
+        @inline(__always)
+        func developLanes(_ logRaw: SIMD3<Double>, corrected: Bool,
+                          usePreparedReciprocals: Bool = true) throws -> SIMD3<Double> {
+            guard logRaw[0].isFinite, logRaw[1].isFinite, logRaw[2].isFinite else {
+                throw Failure.invalid("Build84 原版 H-D 光子曝光无效")
+            }
+            let lookup = corrected ? correctedChannels : initialChannels
+            let r0 = Build84OriginalFilmDIR.npInterp(
+                logRaw[0], axis: exposureAxes[0], values: lookup[0],
+                reciprocals: usePreparedReciprocals ? exposureReciprocals[0] : nil
+            )
+            let r1 = Build84OriginalFilmDIR.npInterp(
+                logRaw[1], axis: exposureAxes[1], values: lookup[1],
+                reciprocals: usePreparedReciprocals ? exposureReciprocals[1] : nil
+            )
+            let r2 = Build84OriginalFilmDIR.npInterp(
+                logRaw[2], axis: exposureAxes[2], values: lookup[2],
+                reciprocals: usePreparedReciprocals ? exposureReciprocals[2] : nil
+            )
+            return SIMD3<Double>(r0, r1, r2)
+        }
+
+        @inline(__always)
+        func inhibitorLanes(_ initialDensity: SIMD3<Double>) throws -> SIMD3<Double> {
+            try Build84OriginalFilmDIR.inhibitorsLanes(
+                density: initialDensity, maximum: maximum, matrix: matrix,
+                positive: positive,
+                highExposureShift: settings.highExposureShift
             )
         }
     }

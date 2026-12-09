@@ -71,6 +71,19 @@ static void SFBuild94Fail(NSError **outError, NSInteger code, NSString *message)
                 sourceLinearACES:(BOOL)sourceLinearACES
            maximumAllowedPixels:(NSInteger)maximumAllowedPixels
                            error:(NSError **)error {
+    return [self decodeURL:url
+          bitsPerComponent:bits
+         sourceLinearACES:sourceLinearACES
+    maximumAllowedPixels:maximumAllowedPixels
+             useCameraWB:YES
+                    error:error];
+}
++ (SFBuild94RawResult *)decodeURL:(NSURL *)url
+                 bitsPerComponent:(NSInteger)bits
+                sourceLinearACES:(BOOL)sourceLinearACES
+           maximumAllowedPixels:(NSInteger)maximumAllowedPixels
+                    useCameraWB:(BOOL)useCameraWB
+                           error:(NSError **)error {
     if (bits != 8 && bits != 16) {
         SFBuild94Fail(error, 6, @"LibRaw 解码位深仅支持显式 8 或 16 bit");
         return nil;
@@ -160,7 +173,11 @@ static void SFBuild94Fail(NSError **outError, NSInteger code, NSString *message)
             raw->params.gamm[0] = 1.0;
             raw->params.gamm[1] = 1.0;
         }
-        raw->params.use_camera_wb = 1;
+        if (useCameraWB) {
+            raw->params.use_camera_wb = 1;
+        } else {
+            raw->params.use_camera_wb = 0;
+        }
         raw->params.use_auto_wb = 0;
         raw->params.half_size = 0;
         rc = libraw_unpack(raw);

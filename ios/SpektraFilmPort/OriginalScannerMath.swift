@@ -82,4 +82,60 @@ enum OriginalScannerMath {
     static func encodeSRGB(_ x: Double) -> Double {
         x <= 0.0031308 ? 12.92*x : 1.055*pow(x,1.0/2.4)-0.055
     }
+
+    // MARK: - Zero-allocation SIMD3&lt;Double&gt; lanes (bit-exact with [Double] paths)
+
+    @inline(__always)
+    static func linearSRGBLanes(xyz: SIMD3&lt;Double&gt;, viewing: String) -> SIMD3&lt;Double&gt; {
+        guard let m = GeneratedScannerReference.transformsXYZToLinearSRGB[viewing],
+              m.count == 9 else { return SIMD3<Double>(repeating: 0.0) }
+        let r = ((0.0 + xyz[0] * m[0]) + xyz[1] * m[3]) + xyz[2] * m[6]
+        let g = ((0.0 + xyz[0] * m[1]) + xyz[1] * m[4]) + xyz[2] * m[7]
+        let b = ((0.0 + xyz[0] * m[2]) + xyz[1] * m[5]) + xyz[2] * m[8]
+        return SIMD3<Double>(r, g, b)
+    }
+
+    @inline(__always)
+    static func compressACESRGCLanes(_ rgb: SIMD3&lt;Double&gt;) -> SIMD3&lt;Double&gt; {
+        let achromatic = max(rgb[0], max(rgb[1], rgb[2]))
+        if !achromatic.isFinite || achromatic <= 1e-12 { return rgb }
+        @inline(__always)
+        func compressChannel(_ channel: Double) -> Double {
+            let distance = (achromatic - channel) / achromatic
+            if distance <= 0 { return channel }
+            let amount = distance / pow(1 + pow(distance, 6), 1.0 / 6.0)
+            return achromatic * (1 - amount)
+        }
+        return SIMD3<Double>(
+            compressChannel(rgb[0]),
+            compressChannel(rgb[1]),
+            compressChannel(rgb[2])
+        )
+    }
+
+    @inline(__always)
+    static func correctBlackWhiteXYZLanes(
+        _ xyz: SIMD3<Double>, yBlack: Double, yWhite: Double,
+        encodedBlack: Double = 0.01, encodedWhite: Double = 0.98
+    ) -> SIMD3&lt;Double&gt; {
+        guard yBlack.isFinite, yWhite.isFinite,
+              yWhite > yBlack + 1e-10 else { return xyz }
+        let targetBlack = decodeSRGB(encodedBlack)
+        let targetWhite = decodeSRGB(encodedWhite)
+        let slope = (targetWhite - targetBlack) / (yWhite - yBlack + 1e-10)
+        let intercept = targetBlack - slope * yBlack
+        let newY = max(0, min(1, slope * xyz[1] + intercept))
+        let multiplier = newY / (xyz[1] + 1e-10)
+        return SIMD3<Double>(xyz[0] * multiplier, xyz[1] * multiplier, xyz[2] * multiplier)
+    }
+
+    @inline(__always)
+    static func sourceCCTFEncodingLanes(_ linear: SIMD3&lt;Double&gt;) -> SIMD3&lt;Double&gt; {
+        let matrix = GeneratedScannerReference.sourceLinearIdentityRGBMatrix
+        precondition(matrix.count == 9)
+        let c0 = ((0.0 + linear[0] * matrix[0]) + linear[1] * matrix[3]) + linear[2] * matrix[6]
+        let c1 = ((0.0 + linear[0] * matrix[1]) + linear[1] * matrix[4]) + linear[2] * matrix[7]
+        let c2 = ((0.0 + linear[0] * matrix[2]) + linear[1] * matrix[5]) + linear[2] * matrix[8]
+        return SIMD3<Double>(encodeSRGB(c0), encodeSRGB(c1), encodeSRGB(c2))
+    }
 }

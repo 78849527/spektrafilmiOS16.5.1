@@ -101,13 +101,18 @@ enum Build80OriginalRAWWhiteBalance {
         return white
     }
 
-    /// Original Python _apply_white_balance_adaptation(rgb, sourceXYZ,
-    /// targetXYZ). CAT02 and ACES/AP0 are used even for negative/superwhite
-    /// finite channels; only the final result is narrowed to np.float32.
-    static func adapt(_ rgb: [Float], sourceWhiteXYZ: [Double],
-                      targetWhiteXYZ: [Double]) throws -> [Float] {
-        guard rgb.count.isMultiple(of:3),
-              sourceWhiteXYZ.count==3,targetWhiteXYZ.count==3,
+    struct LinearMatrix {
+        let m00: Double, m01: Double, m02: Double
+        let m10: Double, m11: Double, m12: Double
+        let m20: Double, m21: Double, m22: Double
+    }
+
+    /// Exact flat 3x3 ACES2065-1 CAT02 chromatic adaptation matrix matching
+    /// Python colour.RGB_to_XYZ -> colour.chromatic_adaptation(Von Kries/CAT02) -> XYZ_to_RGB.
+    static func adaptationMatrix(
+        sourceWhiteXYZ: [Double], targetWhiteXYZ: [Double]
+    ) throws -> LinearMatrix {
+        guard sourceWhiteXYZ.count==3,targetWhiteXYZ.count==3,
               sourceWhiteXYZ.allSatisfy({$0.isFinite}),
               targetWhiteXYZ.allSatisfy({$0.isFinite}),
               sourceWhiteXYZ[1] != 0, targetWhiteXYZ[1] != 0 else {
@@ -126,13 +131,43 @@ enum Build80OriginalRAWWhiteBalance {
             [0,0,to[2]/from[2]]
         ]
         let xyzAdapt=try multiply(multiply(inverse(cat02),diagonal),cat02)
-        let linearRGBMatrix=multiply(multiply(xyzToRGB,xyzAdapt),rgbToXYZ)
-        var output=[Float]()
-        output.reserveCapacity(rgb.count)
+        let m=multiply(multiply(xyzToRGB,xyzAdapt),rgbToXYZ)
+        return LinearMatrix(
+            m00: m[0][0], m01: m[0][1], m02: m[0][2],
+            m10: m[1][0], m11: m[1][1], m12: m[1][2],
+            m20: m[2][0], m21: m[2][1], m22: m[2][2]
+        )
+    }
+
+    /// Returns nil when scene whitepoint matches reference within numpy.allclose
+    /// (rtol=1e-5, atol=1e-8), matching raw_file_processor._postprocess_params.
+    static func adaptationMatrixIfNeeded(
+        kelvin: Double, referenceKelvin: Double = 6504.0
+    ) throws -> LinearMatrix? {
+        let ref = try whitepointXYZ(kelvin: referenceKelvin)
+        let scene = try whitepointXYZ(kelvin: kelvin)
+        let allClose = (0..<3).allSatisfy { i in
+            abs(ref[i] - scene[i]) <= 1e-8 + 1e-5 * abs(scene[i])
+        }
+        if allClose { return nil }
+        return try adaptationMatrix(sourceWhiteXYZ: scene, targetWhiteXYZ: ref)
+    }
+
+    /// Original Python _apply_white_balance_adaptation(rgb, sourceXYZ,
+    /// targetXYZ). CAT02 and ACES/AP0 are used even for negative/superwhite
+    /// finite channels; only the final result is narrowed to np.float32.
+    static func adapt(_ rgb: [Float], sourceWhiteXYZ: [Double],
+                      targetWhiteXYZ: [Double]) throws -> [Float] {
+        guard rgb.count.isMultiple(of:3) else {
+            throw Failure.invalid("Invalid ACES RGB or source/target whitepoint")
+        }
+        let m = try adaptationMatrix(sourceWhiteXYZ: sourceWhiteXYZ, targetWhiteXYZ: targetWhiteXYZ)
+        var output = [Float](repeating: 0, count: rgb.count)
         for k in stride(from:0,to:rgb.count,by:3) {
-            let v=[Double(rgb[k]), Double(rgb[k+1]), Double(rgb[k+2])]
-            let adapted=multiply(linearRGBMatrix,v)
-            output.append(contentsOf:adapted.map {Float($0)})
+            let r = Double(rgb[k]), g = Double(rgb[k+1]), b = Double(rgb[k+2])
+            output[k]   = Float(m.m00 * r + m.m01 * g + m.m02 * b)
+            output[k+1] = Float(m.m10 * r + m.m11 * g + m.m12 * b)
+            output[k+2] = Float(m.m20 * r + m.m21 * g + m.m22 * b)
         }
         return output
     }
@@ -144,5 +179,79 @@ enum Build80OriginalRAWWhiteBalance {
     ) throws -> [Float] {
         try adapt(rgb,sourceWhiteXYZ:whitepointXYZ(kelvin:kelvin),
                   targetWhiteXYZ:whitepointXYZ(kelvin:referenceKelvin))
+    }
+
+    /// Zero-allocation in-place linear ACES2065-1 white balance + green tint
+    /// matching Python raw_file_processor.load_and_process_raw_file:
+    /// 1) CAT02 Von Kries adaptation narrowed to np.float32
+    /// 2) Green-channel np.float32 tint multiplier (when !isclose(tint, 1.0))
+    /// 3) Promoted back to Double for the Float64 physical optical engine.
+    static func applyInPlace(
+        _ rgb: inout [Double],
+        kelvin: Double?,
+        tint: Double?,
+        referenceKelvin: Double = 6504.0
+    ) throws {
+        guard rgb.count.isMultiple(of: 3) else {
+            throw Failure.invalid("Invalid ACES RGB channel count")
+        }
+        let matrix: LinearMatrix? = try kelvin.flatMap {
+            try adaptationMatrixIfNeeded(kelvin: $0, referenceKelvin: referenceKelvin)
+        }
+        let greenTint: Float?
+        if let tint {
+            guard tint.isFinite, tint > 0 else {
+                throw Failure.invalid("RAW tint multiplier must be finite and positive")
+            }
+            if abs(tint - 1.0) <= 1e-8 + 1e-5 * abs(1.0) {
+                greenTint = nil
+            } else {
+                greenTint = Float(tint)
+            }
+        } else {
+            greenTint = nil
+        }
+        if matrix == nil && greenTint == nil { return }
+        let pixelCount = rgb.count / 3
+        if pixelCount == 0 { return }
+        let chunkPixels = 16384
+        let chunks = (pixelCount + chunkPixels - 1) / chunkPixels
+        rgb.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            let runChunk: (Int) -> Void = { chunkIndex in
+                let startP = chunkIndex * chunkPixels
+                let endP = min(pixelCount, startP + chunkPixels)
+                if let m = matrix, let gt = greenTint {
+                    for p in startP..<endP {
+                        let k = p * 3
+                        let r = base[k], g = base[k + 1], b = base[k + 2]
+                        let r32 = Float(m.m00 * r + m.m01 * g + m.m02 * b)
+                        let g32 = Float(m.m10 * r + m.m11 * g + m.m12 * b) * gt
+                        let b32 = Float(m.m20 * r + m.m21 * g + m.m22 * b)
+                        base[k] = Double(r32)
+                        base[k + 1] = Double(g32)
+                        base[k + 2] = Double(b32)
+                    }
+                } else if let m = matrix {
+                    for p in startP..<endP {
+                        let k = p * 3
+                        let r = base[k], g = base[k + 1], b = base[k + 2]
+                        base[k] = Double(Float(m.m00 * r + m.m01 * g + m.m02 * b))
+                        base[k + 1] = Double(Float(m.m10 * r + m.m11 * g + m.m12 * b))
+                        base[k + 2] = Double(Float(m.m20 * r + m.m21 * g + m.m22 * b))
+                    }
+                } else if let gt = greenTint {
+                    for p in startP..<endP {
+                        let k = p * 3 + 1
+                        base[k] = Double(Float(base[k]) * gt)
+                    }
+                }
+            }
+            if chunks > 1 {
+                DispatchQueue.concurrentPerform(iterations: chunks, execute: runChunk)
+            } else {
+                runChunk(0)
+            }
+        }
     }
 }

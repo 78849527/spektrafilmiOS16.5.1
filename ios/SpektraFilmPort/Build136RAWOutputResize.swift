@@ -94,16 +94,50 @@ enum Build136RAWOutputResize {
                     output[i]=sample(i)
                 }
             } else if !lanczos3 {
-                for y in 0..<targetHeight {
-                    try Task.checkCancellation()
-                    for x in 0..<targetWidth {
-                        let dst=(y*targetWidth+x)*3
-                        for row in yt[y] {
-                            for col in xt[x] {
-                                let src=(row.index*width+col.index)*3
-                                let w=row.weight*col.weight
-                                for ch in 0..<3 {output[dst+ch] += sample(src+ch)*w}
+                // Bit-exact with the original 2D area accumulation order, parallelized across
+                // disjoint output row waves with direct unsafe pointer access.
+                let workers = (targetWidth * targetHeight >= 65_536)
+                    ? max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)) : 1
+                try output.withUnsafeMutableBufferPointer { outBuf in
+                    let outPtr = outBuf.baseAddress!
+                    let inPtr = bytes.baseAddress!
+                    for yStart in stride(from: 0, to: targetHeight, by: 32) {
+                        try Task.checkCancellation()
+                        let batch = min(32, targetHeight - yStart)
+                        let active = min(workers, batch)
+                        let work: (Int) -> Void = { worker in
+                            let lo = yStart + batch * worker / active
+                            let hi = yStart + batch * (worker + 1) / active
+                            for y in lo..<hi {
+                                let yList = yt[y]
+                                for x in 0..<targetWidth {
+                                    let dst = (y * targetWidth + x) * 3
+                                    var s0 = 0.0, s1 = 0.0, s2 = 0.0
+                                    let xList = xt[x]
+                                    for row in yList {
+                                        let rowBase = row.index * width
+                                        let rw = row.weight
+                                        for col in xList {
+                                            let off = (rowBase + col.index) * 6
+                                            let w = rw * col.weight
+                                            let v0 = UInt16(inPtr[off]) | (UInt16(inPtr[off + 1]) << 8)
+                                            let v1 = UInt16(inPtr[off + 2]) | (UInt16(inPtr[off + 3]) << 8)
+                                            let v2 = UInt16(inPtr[off + 4]) | (UInt16(inPtr[off + 5]) << 8)
+                                            s0 += Double(Float(v0) / Float(65535.0)) * w
+                                            s1 += Double(Float(v1) / Float(65535.0)) * w
+                                            s2 += Double(Float(v2) / Float(65535.0)) * w
+                                        }
+                                    }
+                                    outPtr[dst] = s0
+                                    outPtr[dst + 1] = s1
+                                    outPtr[dst + 2] = s2
+                                }
                             }
+                        }
+                        if active > 1 {
+                            DispatchQueue.concurrentPerform(iterations: active, execute: work)
+                        } else {
+                            work(0)
                         }
                     }
                 }
@@ -161,18 +195,43 @@ enum Build136RAWOutputResize {
         let xTaps=taps(source:width,target:targetWidth)
         let yTaps=taps(source:height,target:targetHeight)
         var output=[Double](repeating:0,count:targetWidth*targetHeight*3)
-        for y in 0..<targetHeight {
-            for x in 0..<targetWidth {
-                let dst=(y*targetWidth+x)*3
-                for yt in yTaps[y] {
-                    let srcRow=yt.index*width*3
-                    for xt in xTaps[x] {
-                        let src=srcRow+xt.index*3
-                        let w=yt.weight*xt.weight
-                        output[dst] += rgb[src]*w
-                        output[dst+1] += rgb[src+1]*w
-                        output[dst+2] += rgb[src+2]*w
+        // Preserve the original per-channel, yt/xt accumulation order.
+        let workers = (targetWidth * targetHeight >= 65_536)
+            ? max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)) : 1
+        rgb.withUnsafeBufferPointer { srcBuf in
+            output.withUnsafeMutableBufferPointer { dstBuf in
+                let srcPtr = srcBuf.baseAddress!
+                let dstPtr = dstBuf.baseAddress!
+                let work: (Int) -> Void = { worker in
+                    let lo = targetHeight * worker / workers
+                    let hi = targetHeight * (worker + 1) / workers
+                    for y in lo..<hi {
+                        let yList = yTaps[y]
+                        for x in 0..<targetWidth {
+                            let dst = (y * targetWidth + x) * 3
+                            var s0 = 0.0, s1 = 0.0, s2 = 0.0
+                            let xList = xTaps[x]
+                            for yt in yList {
+                                let srcRow = yt.index * width * 3
+                                let yw = yt.weight
+                                for xt in xList {
+                                    let src = srcRow + xt.index * 3
+                                    let w = yw * xt.weight
+                                    s0 += srcPtr[src] * w
+                                    s1 += srcPtr[src + 1] * w
+                                    s2 += srcPtr[src + 2] * w
+                                }
+                            }
+                            dstPtr[dst] = s0
+                            dstPtr[dst + 1] = s1
+                            dstPtr[dst + 2] = s2
+                        }
                     }
+                }
+                if workers > 1 && targetHeight > 1 {
+                    DispatchQueue.concurrentPerform(iterations: workers, execute: work)
+                } else {
+                    work(0)
                 }
             }
         }

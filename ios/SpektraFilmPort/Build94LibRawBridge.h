@@ -45,6 +45,16 @@ NS_ASSUME_NONNULL_BEGIN
                     maximumAllowedPixels:(NSInteger)maximumAllowedPixels
                                     error:(NSError * _Nullable * _Nullable)error
     NS_SWIFT_NAME(decode(_:bitsPerComponent:sourceLinearACES:maximumAllowedPixels:));
+/// Step 4A: explicit useCameraWB control matching original Python raw_file_processor:
+/// YES for 'as_shot' (LibRaw camera WB); NO for 'daylight'/'tungsten'/'custom'
+/// (LibRaw daylight-balanced base followed by linear ACES CAT02 adaptation + tint).
++ (nullable SFBuild94RawResult *)decodeURL:(NSURL *)url
+                          bitsPerComponent:(NSInteger)bits
+                         sourceLinearACES:(BOOL)sourceLinearACES
+                    maximumAllowedPixels:(NSInteger)maximumAllowedPixels
+                             useCameraWB:(BOOL)useCameraWB
+                                    error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(decode(_:bitsPerComponent:sourceLinearACES:maximumAllowedPixels:useCameraWB:));
 @end
 
 /// Build123: Objective-C AVFoundation immediate settings-validation guard.
