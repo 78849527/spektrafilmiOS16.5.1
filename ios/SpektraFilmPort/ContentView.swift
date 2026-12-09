@@ -3173,7 +3173,8 @@ final class PhotoEditorModel: ObservableObject {
                 additionalBytesPerPixel:envelope.additionalBytesPerPixel,
                 physicalMemory:ProcessInfo.processInfo.physicalMemory,
                 camera:envelope.cameraDiffusion,paper:envelope.paperDiffusion,
-                compactSequentialFFT:envelope.compactSequentialFFT)
+                compactSequentialFFT:envelope.compactSequentialFFT,
+                useRealFFT2D:true)
             let n=geometry.dimensions.pixels
             let packedBytes=UInt64(inputCrop?.sourceWidth ?? opticalWidth) *
                 UInt64(inputCrop?.sourceHeight ?? opticalHeight)*6 +
@@ -3183,7 +3184,7 @@ final class PhotoEditorModel: ObservableObject {
             let plan=try SafeExportResolution.capture(width:opticalWidth,height:opticalHeight,
                 mode:resolution,estimatedBytesPerPixel:(peak+n-1)/n)
             try SafeExportResolution.validateBeforeRender(plan)
-            try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:settings)
+            try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:settings,useRealFFT2D:true)
             return plan
         }
         if tiff16 && sourcePixelIOEnabled &&
@@ -3216,7 +3217,8 @@ final class PhotoEditorModel: ObservableObject {
                 let settings=try sourcePhysicalParameters()
                 try OriginalSourcePhysicalImage.validateMemoryBudget(
                     width:opticalWidth,height:opticalHeight,
-                    parameters:settings
+                    parameters:settings,
+                    useRealFFT2D:true
                 )
             } else {
                 let (data, _) = try validateSourcePixelIO()
@@ -3258,7 +3260,8 @@ final class PhotoEditorModel: ObservableObject {
                 additionalBytesPerPixel:footprint.additionalBytesPerPixel,
                 physicalMemory:ProcessInfo.processInfo.physicalMemory,
                 camera:footprint.cameraDiffusion,paper:footprint.paperDiffusion,
-                compactSequentialFFT:footprint.compactSequentialFFT)
+                compactSequentialFFT:footprint.compactSequentialFFT,
+                useRealFFT2D:true)
             let pixels=UInt64(opticalWidth)*UInt64(opticalHeight)
             // Round UP to the next whole byte per pixel, never understate
             // the original FFT workspace or sequential phase maximum.
@@ -3306,7 +3309,8 @@ final class PhotoEditorModel: ObservableObject {
             // JPEG/TIFF16 output is explicitly downsampled further.
             try OriginalSourcePhysicalImage.validateMemoryBudget(
                 width:opticalWidth,height:opticalHeight,
-                parameters:rawPhysicalSettings
+                parameters:rawPhysicalSettings,
+                useRealFFT2D:true
             )
         } else if sourcePixelIOEnabled && sourcePhysicalDirectEnabled {
             // Ordinary non-RAW full-physical handling remains unchanged.

@@ -57,7 +57,8 @@ enum Build106SourceMemoryLedger {
         filmHalation:Bool,paperDiffusion:Bool,stageObserver:Bool,
         paperStageObserver:Bool,outputGamut:Bool,parallelGrain:Bool,
         serialMicrostructureActive:Bool=true,
-        sequentialOptics:Bool=false
+        sequentialOptics:Bool=false,
+        allowParallelGrainSequential:Bool=false
     ) -> UInt64 {
         let conservative=additional(
             scannerFinish:scannerFinish,scannerGlare:scannerGlare,
@@ -75,8 +76,8 @@ enum Build106SourceMemoryLedger {
         // 40 for lens/print, 32 for glare, prior 56/64 grain margin.
         // No future-release credit: actual phase entry checks below.
         if sequentialOptics && !stageObserver && !paperStageObserver &&
-           !parallelGrain && !outputGamut && (!grain || grainSublayers) {
-            let grainPeak:UInt64=grain ? (serialMicrostructureActive ? 64 : 56) : 0
+           (!parallelGrain || allowParallelGrainSequential) && !outputGamut && (!grain || grainSublayers) {
+            let grainPeak:UInt64=grain ? (parallelGrain ? 72 : (serialMicrostructureActive ? 64 : 56)) : 0
             return [grainPeak,scannerFinish ? 40 : 0,scannerGlare ? 32 : 0,
                     cameraLens ? 40 : 0,filmHalation ? 64 : 0,
                     paperDiffusion ? 40 : 0].max() ?? 0
@@ -115,12 +116,14 @@ enum Build106SourceMemoryLedger {
         scannerFinish:Bool,scannerGlare:Bool,grain:Bool,
         cameraLens:Bool,filmHalation:Bool,paperDiffusion:Bool,
         stageObserver:Bool,paperStageObserver:Bool,parallelGrain:Bool,
-        sequentialOptics:Bool=false,serialMicrostructureActive:Bool=true
+        sequentialOptics:Bool=false,serialMicrostructureActive:Bool=true,
+        allowParallelGrainSequential:Bool=false
     ) -> PhaseModel {
         let observer = (stageObserver ? stageObserverBytesPerPixel : 0)
             + (paperStageObserver ? paperStageBytesPerPixel : 0)
-        let compact=sequentialOptics && !stageObserver && !paperStageObserver && !parallelGrain
-        let grainExtra=compact ? UInt64(serialMicrostructureActive ? 64 : 56) :
+        let compact=sequentialOptics && !stageObserver && !paperStageObserver &&
+            (!parallelGrain || allowParallelGrainSequential)
+        let grainExtra=compact ? UInt64(parallelGrain ? 72 : (serialMicrostructureActive ? 64 : 56)) :
             grainBytesPerPixel+(parallelGrain ? parallelGrainExtraBytesPerPixel : 0)
         let halationExtra=compact ? UInt64(64) : filmHalationBytesPerPixel
         let glareExtra=compact ? UInt64(32) : scannerGlareBytesPerPixel

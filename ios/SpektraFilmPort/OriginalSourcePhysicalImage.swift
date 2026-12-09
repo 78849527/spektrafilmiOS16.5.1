@@ -199,7 +199,8 @@ enum OriginalSourcePhysicalImage {
         cameraDiffusion:(settings:OriginalSourceDiffusion.Settings,pixelUM:Double)?=nil,
         paperDiffusion:(settings:OriginalSourceDiffusion.Settings,pixelUM:Double)?=nil,
         compactSequentialFFT:Bool=false,
-        retainedFFTBytesPerPixel:UInt64=0
+        retainedFFTBytesPerPixel:UInt64=0,
+        useRealFFT2D:Bool=false
     ) throws {
         guard width>0,height>0,width<=8192,height<=8192,
               width<=maximumPixels/height else {
@@ -229,7 +230,8 @@ enum OriginalSourcePhysicalImage {
             physicalMemory:physical,processAvailable:headroom,
             camera:cameraDiffusion,paper:paperDiffusion,
             compactSequentialFFT:compactSequentialFFT,
-            retainedFFTBytesPerPixel:retainedFFTBytesPerPixel
+            retainedFFTBytesPerPixel:retainedFFTBytesPerPixel,
+            useRealFFT2D:useRealFFT2D
         )
         try Build91PhysicalMemory.validate(
             plan,alreadyCommittedInputBytes:alreadyCommittedInputBytes
@@ -273,7 +275,7 @@ enum OriginalSourcePhysicalImage {
         let microStd=parameters.sourceGrain.microstructureNM*0.001/grainPixelUM
         let serialMicrostructureActive = !grainPixelUM.isFinite || grainPixelUM<=0 ||
             !microStd.isFinite || microStd>0.05
-        let sequentialOptics = !stageObserver && !parameters.sourceGrain.useUnseededParallel &&
+        let sequentialOptics = !stageObserver &&
             (!parameters.sourceGrain.active || parameters.sourceGrain.sublayersActive) &&
             parameters.sourceOutputGamut == nil && parameters.deterministicPixelWorkers==1
         let extra=Build106SourceMemoryLedger.productionAdditional(
@@ -292,7 +294,8 @@ enum OriginalSourcePhysicalImage {
             outputGamut:parameters.sourceOutputGamut != nil,
             parallelGrain:parameters.sourceGrain.useUnseededParallel,
             serialMicrostructureActive:serialMicrostructureActive,
-            sequentialOptics:sequentialOptics
+            sequentialOptics:sequentialOptics,
+            allowParallelGrainSequential:true
         )
         let phases=Build106SourceMemoryLedger.phaseModel(
             base:estimatedPeakBytesPerPixel,admittedAdditional:extra,
@@ -306,7 +309,8 @@ enum OriginalSourcePhysicalImage {
             paperStageObserver:stageObserver && !SpectralPhysics.isPositiveFilm(parameters.filmID),
             parallelGrain:parameters.sourceGrain.useUnseededParallel,
             sequentialOptics:sequentialOptics,
-            serialMicrostructureActive:serialMicrostructureActive
+            serialMicrostructureActive:serialMicrostructureActive,
+            allowParallelGrainSequential:true
         )
         return MemoryEnvelope(
             additionalBytesPerPixel:extra,compactSequentialFFT:sequentialOptics,phaseModel:phases,
@@ -319,7 +323,8 @@ enum OriginalSourcePhysicalImage {
     static func validateMemoryBudget(
         width:Int,height:Int,parameters:Parameters,
         stageObserver:Bool=false,
-        alreadyCommittedInputBytes:UInt64=0
+        alreadyCommittedInputBytes:UInt64=0,
+        useRealFFT2D:Bool=false
     ) throws {
         let envelope=memoryEnvelope(
             width:width,height:height,parameters:parameters,
@@ -331,7 +336,8 @@ enum OriginalSourcePhysicalImage {
             alreadyCommittedInputBytes:alreadyCommittedInputBytes,
             cameraDiffusion:envelope.cameraDiffusion,
             paperDiffusion:envelope.paperDiffusion,
-            compactSequentialFFT:envelope.compactSequentialFFT
+            compactSequentialFFT:envelope.compactSequentialFFT,
+            useRealFFT2D:useRealFFT2D
         )
     }
 
@@ -1164,10 +1170,10 @@ enum OriginalSourcePhysicalImage {
         // Independent RGB spans reuse existing input/inhibitor storage.
         // No new full-frame intermediate, RNG or spatial convolution in workers.
         guard compactPixelWorkers==1 || (compactPixelWorkers==2 &&
-              compactOptics && activePrintDiffusion && filmDensityReuse==nil &&
+              compactOptics && filmDensityReuse==nil &&
               paperDensityReuse==nil && stageDoubleObserver==nil &&
               parameters.deterministicPixelWorkers==1) else {
-            throw Failure.invalid("双核 H-D 候选需要独立紧凑 Float64 印相扩散路径")
+            throw Failure.invalid("双核 H-D 候选需要独立紧凑 Float64 光学路径")
         }
         // Recheck actual headroom immediately before a stage allocates
         // large buffers. Include potential COW and conservative per-stage
@@ -1206,13 +1212,15 @@ enum OriginalSourcePhysicalImage {
                 alreadyCommittedInputBytes:committedInputBytes+committedCacheBytes,
                 cameraDiffusion:envelope.cameraDiffusion,paperDiffusion:envelope.paperDiffusion,
                 compactSequentialFFT:compactCache,
-                retainedFFTBytesPerPixel:compactCache ? 24 : 0)
+                retainedFFTBytesPerPixel:compactCache ? 24 : 0,
+                useRealFFT2D:useRealFFT2D)
             if compactCache {phaseMemoryObserver?("full_optical_cache_budget_admitted")}
         } else {
             try validateMemoryBudget(
                 width:w,height:h,parameters:parameters,
                 stageObserver:stageDoubleObserver != nil,
-                alreadyCommittedInputBytes:committedInputBytes
+                alreadyCommittedInputBytes:committedInputBytes,
+                useRealFFT2D:useRealFFT2D
             )
         }
         // Python's FilmingStage accepts finite source RGB without global
@@ -1802,11 +1810,11 @@ enum OriginalSourcePhysicalImage {
         } else if controlledFilmGrain || reuseKey != nil || parallelPrint {
             // Grain RNG and full-frame filters have finished. Only the
             // deterministic density-to-paper/scanner mapping is parallel.
-            if parallelPrint {
+            if parallelPrint || (compactPixelWorkers > 1 && stageDoubleObserver == nil) {
                 phaseMemoryObserver?("parallel_grain_print_begin")
                 var noAux = [Double]()
                 try OPTDeterministicPixels.applyLanes(&frame.rgb, auxiliary: &noAux,
-                    workers: parameters.deterministicPixelWorkers) { _, density in
+                    workers: compactPixelWorkers > 1 ? compactPixelWorkers : parameters.deterministicPixelWorkers) { _, density in
                         (try printPixelLanes(density), nil)
                     }
             } else if stageDoubleObserver == nil && canUsePrintLanes {

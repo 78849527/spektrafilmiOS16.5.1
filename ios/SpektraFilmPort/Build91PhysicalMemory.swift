@@ -96,7 +96,8 @@ enum Build91PhysicalMemory {
         paper:(settings:OriginalSourceDiffusion.Settings,pixelUM:Double)?=nil,
         diagnosticExtendedGeometry:Bool=false,
         compactSequentialFFT:Bool=false,
-        retainedFFTBytesPerPixel:UInt64=0
+        retainedFFTBytesPerPixel:UInt64=0,
+        useRealFFT2D:Bool=false
     ) throws->Plan {
         // Extended dry-run only: use the actual existing FIR/YVV backend
         // geometry envelope. All production callers retain the 13MP gate
@@ -133,8 +134,11 @@ enum Build91PhysicalMemory {
         // check in validate(), never by an arbitrary scratch ceiling.
         func fftBytes(_ f:FFT)->UInt64 {
             let scratch=compactSequentialFFT
-                ? OriginalSourceDiffusion.compactScratchBytes(
-                    fftWidth:f.fftWidth,fftHeight:f.fftHeight,kernelSize:2*f.radius+1)
+                ? (useRealFFT2D
+                    ? OriginalSourceDiffusion.compactRealScratchBytes(
+                        fftWidth:f.fftWidth,fftHeight:f.fftHeight,kernelSize:2*f.radius+1)
+                    : OriginalSourceDiffusion.compactScratchBytes(
+                        fftWidth:f.fftWidth,fftHeight:f.fftHeight,kernelSize:2*f.radius+1))
                 : f.actualScratchBytes
             return scratch+f.psfBytes
         }

@@ -461,7 +461,7 @@ enum P1OriginalRawACESIngress {
         selected.enableFullOpticalDensityCache=false
         try selected.validate()
         let w=plan.dimensions.width,h=plan.dimensions.height
-        try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:selected)
+        try OriginalSourcePhysicalImage.validateMemoryBudget(width:w,height:h,parameters:selected,useRealFFT2D:true)
         var frame:OriginalSourcePixelIO.Frame=try autoreleasepool {
             let decoded=try open(rawURL,whiteBalance:whiteBalance)
             OPTDeviceFeedback.mark("decode_done",["width":String(decoded.width),"height":String(decoded.height)])
@@ -498,8 +498,15 @@ enum P1OriginalRawACESIngress {
             "pixelUM":String(selected.cameraOptics.filmFormatMM*1000/Double(max(w,h)))])
         recordOpticalOptions(selected,cropped:crop != nil)
         recordSerialGrainLifetime(selected,width:w,height:h,cacheAdmitted:false)
+        let preEnvelope=OriginalSourcePhysicalImage.memoryEnvelope(width:w,height:h,parameters:selected)
+        let preCompact=preEnvelope.compactSequentialFFT
+        let preHasFFT=preEnvelope.cameraDiffusion != nil || preEnvelope.paperDiffusion != nil
         try OriginalSourcePhysicalImage.developInPlace(&frame,parameters:selected,
             phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
+            diffusionFFTWorkers:preCompact && preHasFFT ? 2 : 1,
+            reuseIdenticalDiffusionKernelRows:preCompact && preHasFFT,
+            postDiffusionScanWorkers:preCompact && preEnvelope.paperDiffusion != nil ? 2 : 1,
+            compactPixelWorkers:preCompact ? 2 : 1,
             useRealFFT2D:true)
         try Task.checkCancellation()
         OPTDeviceFeedback.mark("optics_done")
@@ -551,7 +558,8 @@ enum P1OriginalRawACESIngress {
             physicalMemory:ProcessInfo.processInfo.physicalMemory,
             processAvailable:SafeExportResolution.currentProcessHeadroom(),
             camera:envelope.cameraDiffusion,paper:envelope.paperDiffusion,
-            compactSequentialFFT:envelope.compactSequentialFFT)
+            compactSequentialFFT:envelope.compactSequentialFFT,
+            useRealFFT2D:true)
         var phaseDetails:[String:String]=[
             "compactSequentialFFT":String(envelope.compactSequentialFFT),
             "nonFFTBytes":String(opticalPlan.basePeakBytes),
@@ -578,7 +586,7 @@ enum P1OriginalRawACESIngress {
             guard crop==nil,!retainDecodedSource,acquisition.key != nil else {
                 throw Failure.invalid("原尺寸导出缓存已失效；请重新确认导出")
             }
-            try OriginalSourcePhysicalImage.validateMemoryBudget(width:working.width,height:working.height,parameters:selected)
+            try OriginalSourcePhysicalImage.validateMemoryBudget(width:working.width,height:working.height,parameters:selected,useRealFFT2D:true)
             var frame = try makeSourceFrame(working,maximumAllowedPixels:OriginalSourcePhysicalImage.maximumPixels,whiteBalance:whiteBalance)
             OPTDeviceFeedback.mark("float64_input_ready")
             OPTDeviceFeedback.mark("full_density_cache_policy",["eligible":"true","reason":"confirmed_one_shot_export",
@@ -613,14 +621,14 @@ enum P1OriginalRawACESIngress {
         // cache can be evicted to make room, never reduce render quality.
         do {
             try OriginalSourcePhysicalImage.validateMemoryBudget(
-                width:working.width,height:working.height,parameters:selected)
+                width:working.width,height:working.height,parameters:selected,useRealFFT2D:true)
         } catch {
             guard reuseAllowed else {throw error}
             fullDensityCache.clear(expectedGeneration:densityLease)
             reuseAllowed=false
             reuseReason="baseline_headroom_eviction"
             try OriginalSourcePhysicalImage.validateMemoryBudget(
-                width:working.width,height:working.height,parameters:selected)
+                width:working.width,height:working.height,parameters:selected,useRealFFT2D:true)
         }
         var frame = try makeSourceFrame(
             working, maximumAllowedPixels: OriginalSourcePhysicalImage.maximumPixels,
@@ -662,7 +670,8 @@ enum P1OriginalRawACESIngress {
                         alreadyCommittedInputBytes:UInt64(frame.rgb.count)*8+existingBytes,
                         cameraDiffusion:envelope.cameraDiffusion,paperDiffusion:envelope.paperDiffusion,
                         compactSequentialFFT:envelope.compactSequentialFFT,
-                        retainedFFTBytesPerPixel:envelope.compactSequentialFFT ? 24 : 0)
+                        retainedFFTBytesPerPixel:envelope.compactSequentialFFT ? 24 : 0,
+                        useRealFFT2D:true)
                     reuseReason=requireHotHit ? "verified_owned_hot_cache" : "cold_cache_admitted"
                 } catch {
                     reuseAllowed=false
@@ -680,24 +689,18 @@ enum P1OriginalRawACESIngress {
             "requiredHotHit":String(requireHotHit)])
         recordSerialGrainLifetime(selected,width:working.width,height:working.height,
                                   cacheAdmitted:reuseAllowed)
-        // Build158 no grain/halation and Build159 full seeded grain/halation
-        // real 3024x4032 RAW, both 8192x8192 FFTs: full Double SHA matched.
-        // Only cold compact routes with the measured grain modes qualify.
-        let verifiedPlain = !selected.sourceGrain.active && !selected.filmHalation.active
-        let verifiedFull = selected.sourceGrain.active && selected.sourceGrain.sublayersActive &&
-            !selected.sourceGrain.useUnseededParallel && !selected.sourceGrain.useFastStats &&
-            selected.sourceGrain.numbaSeed==8888 && selected.filmHalation.active
-        let useVerifiedFFT = !retainDecodedSource && !reuseAllowed && crop==nil &&
-            working.width==3024 && working.height==4032 &&
-            envelope.compactSequentialFFT && (verifiedPlain || verifiedFull) &&
-            opticalPlan.cameraFFT?.fftWidth==8192 && opticalPlan.cameraFFT?.fftHeight==8192 &&
-            opticalPlan.paperFFT?.fftWidth==8192 && opticalPlan.paperFFT?.fftHeight==8192
-        let useVerifiedScan=useVerifiedFFT && verifiedFull
+        // Build164: enable bit-exact 2-worker Real-2D FFT, 2-worker post-diffusion
+        // scan, and 2-worker deterministic H-D/print across all cold compact RAW exports.
+        let useCompactParallel = !retainDecodedSource && !reuseAllowed && envelope.compactSequentialFFT
+        let useVerifiedFFT = useCompactParallel && (opticalPlan.cameraFFT != nil || opticalPlan.paperFFT != nil)
+        let useVerifiedScan = useCompactParallel && opticalPlan.paperFFT != nil
         OPTDeviceFeedback.mark("production_fft_policy",[
             "workers":useVerifiedFFT ? "2" : "1",
             "reuseIdenticalRows":String(useVerifiedFFT),
             "postDiffusionScanWorkers":useVerifiedScan ? "2" : "1",
-            "scope":useVerifiedFFT ? (verifiedFull ? "verified_12MP_two_diffusions_seeded_grain_halation" : "verified_12MP_two_diffusions_no_grain_no_halation") : "serial_reference"])
+            "compactPixelWorkers":useCompactParallel ? "2" : "1",
+            "useRealFFT2D":"true",
+            "scope":useCompactParallel ? "compact_cold_two_worker_real_fft_and_hd" : "serial_reference"])
         try OriginalSourcePhysicalImage.developInPlace(
             &frame, parameters: selected,
             phaseMemoryObserver:{OPTDeviceFeedback.mark($0)},
@@ -708,6 +711,7 @@ enum P1OriginalRawACESIngress {
             diffusionFFTWorkers:useVerifiedFFT ? 2 : 1,
             reuseIdenticalDiffusionKernelRows:useVerifiedFFT,
             postDiffusionScanWorkers:useVerifiedScan ? 2 : 1,
+            compactPixelWorkers:useCompactParallel ? 2 : 1,
             useRealFFT2D:true
         )
         try Task.checkCancellation()

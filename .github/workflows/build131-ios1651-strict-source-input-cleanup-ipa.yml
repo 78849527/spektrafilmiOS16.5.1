@@ -388,20 +388,16 @@ jobs:
           assert 'diffusionFFTWorkers:workers' in exportFFT and 'reuseIdenticalDiffusionKernelRows:reuseRows' in exportFFT
           assert 'runFullExportFFTComparison(rawURL,opticalSettings:parameters)' in editor
           assert 'rawQuickPreviewLongEdge' not in exportFFT
-          assert 'let useVerifiedFFT = !retainDecodedSource && !reuseAllowed && crop==nil' in full
-          assert 'working.width==3024 && working.height==4032' in full
-          assert '!selected.sourceGrain.active' in full and '!selected.filmHalation.active' in full
+          assert 'let useCompactParallel = !retainDecodedSource && !reuseAllowed && envelope.compactSequentialFFT' in full
           assert 'diffusionFFTWorkers:useVerifiedFFT ? 2 : 1' in full
           assert 'postDiffusionScanWorkers:scanWorkers' in exportFFT
           assert 'parallel_post_diffusion_scan_begin' in physical
           assert 'postDiffusionScanWorkers:Int=1' in physical
           assert 'postDiffusionScanWorkers:useVerifiedScan ? 2 : 1' in full
-          assert 'let useVerifiedScan=useVerifiedFFT && verifiedFull' in full
-          assert 'envelope.compactSequentialFFT && (verifiedPlain || verifiedFull)' in full
-          assert 'selected.sourceGrain.numbaSeed==8888' in full
+          assert 'let useVerifiedScan = useCompactParallel && opticalPlan.paperFFT != nil' in full
           assert 'compactPixelWorkers:pixelWorkers' in exportFFT
           assert 'compactPixelWorkers:Int=1' in physical
-          assert 'compactPixelWorkers:' not in full
+          assert 'compactPixelWorkers:useCompactParallel ? 2 : 1' in full
           assert 'existingDensity(expectedGeneration:' in candidate
           assert 'alreadyCommittedInputBytes:committedInputBytes+committedCacheBytes' in physical
           assert 'cache.baseAddress != input.baseAddress' in physical
