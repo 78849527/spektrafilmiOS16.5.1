@@ -25,6 +25,7 @@ SCRIPTS = (
     "ios/scripts/build129_float_srgb_compatibility_audit.py",
     "ios/scripts/build129_precise_mode_gate_audit.py",
     "ios/scripts/build131_original_input_fidelity_audit.py",
+    "ios/scripts/build164_native_raw_pro_camera_audit.py",
 )
 for script in SCRIPTS:
     print(f"RUN {script}", flush=True)
